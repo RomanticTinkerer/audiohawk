@@ -19,6 +19,8 @@
 #include <pipewire/extensions/metadata.h>
 #include <pipewire/filter.h>
 #include <spa/param/audio/format-utils.h>
+#include <spa/param/props.h>
+#include <spa/pod/parser.h>
 #include <spa/utils/result.h>
 
 #include <errno.h>
@@ -107,6 +109,11 @@ struct AhPipewireEq {
     bool have_metadata;
 
     struct pw_proxy *sink_proxy;
+    struct spa_hook sink_listener;
+    float sink_vol[2];
+    bool sink_mute;
+    _Atomic float sink_gain_l;
+    _Atomic float sink_gain_r;
     uint32_t sink_id;
     uint64_t sink_serial;
 
@@ -145,6 +152,7 @@ struct AhPipewireEq {
     AhPitchState pitch;
     AhLimiter lim;
     float pre_g, vol_g, lev_g, lev_ms;
+    float sink_g_l, sink_g_r;
 
     uint32_t process_rate;
 
@@ -362,6 +370,8 @@ static void reset_dsp_state(AhPipewireEq *eq, uint32_t rate)
     eq->vol_g = 1.f;
     eq->lev_g = 1.f;
     eq->lev_ms = 0.04f;
+    eq->sink_g_l = atomic_load(&eq->sink_gain_l);
+    eq->sink_g_r = atomic_load(&eq->sink_gain_r);
     if (eq->adv)
         ah_advanced_reset(eq->adv);
 }
@@ -841,8 +851,17 @@ static void on_filter_process(void *data, struct spa_io_position *position)
     if (eq->adv)
         ah_advanced_process_block(eq->adv, out_l, out_r, n_samples, rate);
 
-    for (uint32_t i = 0; i < n_samples; ++i)
+    const float sink_l = atomic_load(&eq->sink_gain_l);
+    const float sink_r = atomic_load(&eq->sink_gain_r);
+    /* Sink volume, balance and mute go after the effects, so they always see the
+     * mix as the app sent it, and before the limiter, so volume over 100% can't clip. */
+    for (uint32_t i = 0; i < n_samples; ++i) {
+        eq->sink_g_l = glide(eq->sink_g_l, sink_l, b->k_s);
+        eq->sink_g_r = glide(eq->sink_g_r, sink_r, b->k_s);
+        out_l[i] *= eq->sink_g_l;
+        out_r[i] *= eq->sink_g_r;
         ah_limiter_tick(&eq->lim, &out_l[i], &out_r[i]);
+    }
 
     ah_rt_release(&eq->dsp_busy);
 }
@@ -887,6 +906,59 @@ static uint32_t resolve_hardware_sink(AhPipewireEq *eq)
     return best;
 }
 
+static void on_sink_param(void *data, int seq, uint32_t id, uint32_t index,
+                          uint32_t next, const struct spa_pod *param)
+{
+    AhPipewireEq *eq = data;
+    (void)seq;
+    (void)index;
+    (void)next;
+    if (id != SPA_PARAM_Props || !param)
+        return;
+
+    uint32_t csize = 0, ctype = 0, n_vols = 0;
+    const void *vols_ptr = NULL;
+    bool mute = eq->sink_mute;
+    if (spa_pod_parse_object(param,
+                             SPA_TYPE_OBJECT_Props, NULL,
+                             SPA_PROP_channelVolumes,
+                             SPA_POD_OPT_Array(&csize, &ctype, &n_vols, &vols_ptr),
+                             SPA_PROP_mute, SPA_POD_OPT_Bool(&mute)) < 0)
+        return;
+
+    if (vols_ptr && ctype == SPA_TYPE_Float && csize == sizeof(float) && n_vols >= 1) {
+        const float *vols = vols_ptr;
+        eq->sink_vol[0] = vols[0];
+        eq->sink_vol[1] = n_vols >= 2 ? vols[1] : vols[0];
+    }
+    eq->sink_mute = mute;
+    atomic_store(&eq->sink_gain_l, eq->sink_mute ? 0.f : eq->sink_vol[0]);
+    atomic_store(&eq->sink_gain_r, eq->sink_mute ? 0.f : eq->sink_vol[1]);
+}
+
+static const struct pw_node_events sink_events = {
+    PW_VERSION_NODE_EVENTS,
+    .param = on_sink_param,
+};
+
+static void destroy_sink_proxy(AhPipewireEq *eq, bool destroy_proxy)
+{
+    if (!eq->sink_proxy)
+        return;
+    spa_hook_remove(&eq->sink_listener);
+    memset(&eq->sink_listener, 0, sizeof(eq->sink_listener));
+    if (destroy_proxy)
+        pw_proxy_destroy(eq->sink_proxy);
+    eq->sink_proxy = NULL;
+    eq->sink_id = 0;
+    eq->sink_serial = 0;
+    eq->sink_vol[0] = 1.f;
+    eq->sink_vol[1] = 1.f;
+    eq->sink_mute = false;
+    atomic_store(&eq->sink_gain_l, 1.f);
+    atomic_store(&eq->sink_gain_r, 1.f);
+}
+
 static int create_virtual_sink(AhPipewireEq *eq)
 {
     if (eq->sink_proxy)
@@ -900,8 +972,8 @@ static int create_virtual_sink(AhPipewireEq *eq)
         PW_KEY_NODE_GROUP, AH_NODE_GROUP,
         PW_KEY_FACTORY_NAME, "support.null-audio-sink",
         "audio.position", "FL,FR",
-        /* Honor sink soft-volume on the monitor feed into the DSP. */
-        "monitor.channel-volumes", "true",
+        /* Sink volume is applied after the DSP, in on_filter_process(). */
+        "monitor.channel-volumes", "false",
         "monitor.passthrough", "true",
         /* Stay out of default-device election (EasyEffects pattern). */
         PW_KEY_PRIORITY_SESSION, "0",
@@ -919,6 +991,10 @@ static int create_virtual_sink(AhPipewireEq *eq)
         set_err(eq, "failed to create virtual sink");
         return -1;
     }
+
+    pw_proxy_add_object_listener(eq->sink_proxy, &eq->sink_listener, &sink_events, eq);
+    pw_node_subscribe_params((struct pw_node *)eq->sink_proxy,
+                             (uint32_t[]){SPA_PARAM_Props}, 1);
 
     core_sync(eq);
 
@@ -1207,13 +1283,7 @@ static void teardown_graph(AhPipewireEq *eq)
         eq->port_in_l = eq->port_in_r = eq->port_out_l = eq->port_out_r = NULL;
     }
 
-    if (eq->sink_proxy) {
-        if (alive)
-            pw_proxy_destroy(eq->sink_proxy);
-        eq->sink_proxy = NULL;
-        eq->sink_id = 0;
-        eq->sink_serial = 0;
-    }
+    destroy_sink_proxy(eq, alive);
 
     if (alive)
         core_sync(eq);
@@ -1300,10 +1370,7 @@ static void disconnect_pw(AhPipewireEq *eq)
     }
     eq->n_links = 0;
 
-    if (eq->sink_proxy) {
-        pw_proxy_destroy(eq->sink_proxy);
-        eq->sink_proxy = NULL;
-    }
+    destroy_sink_proxy(eq, true);
 
     if (eq->metadata) {
         spa_hook_remove(&eq->metadata_listener);
@@ -1529,6 +1596,11 @@ AhPipewireEq *ah_pw_eq_create(void)
     atomic_init(&eq->disconnected, false);
     atomic_init(&eq->shutting_down, false);
     atomic_init(&eq->recover_busy, false);
+    eq->sink_vol[0] = 1.f;
+    eq->sink_vol[1] = 1.f;
+    eq->sink_mute = false;
+    atomic_init(&eq->sink_gain_l, 1.f);
+    atomic_init(&eq->sink_gain_r, 1.f);
     ah_effects_defaults(&eq->fx);
     ah_advanced_defaults(&eq->adv_state);
     eq->adv = ah_advanced_create();
