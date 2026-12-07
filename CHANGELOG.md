@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.5b - 2026-12-07
+
+### Fixed
+- A balance setting on the AudioHawk sink (one channel's volume lower than the other) used to reach the effects before they ran. Every centre effect then read the gap as side content, so one speaker got all the punch and the centre fell apart. Volume, balance and mute are now applied after the effects, like an amp's volume knob, so the effects always hear the mix exactly as the app sent it
+- Turning the volume down no longer changes how the compressors and the centre effects react, since their thresholds now see the full signal
+
 ## 0.5.5 - 2026-11-26
 
 More for the centre. The Centre tab grows from three effects to seven, and each new one works in its own way.
