@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.6 - 2026-12-08
+
+More power for the centre. Kicks and snares lost most of their punch on the way out, so this release fixes the output stage and rebuilds Centre Punch.
+
+### Added
+- Smart Boost: Volume Boost now raises your speaker volume first, as far as it can go below 100%, and only boosts digitally past that. A digital boost pushes every kick into the limiter and flattens it, while the speaker volume is clean gain. The volume slider moves so you can see it, and AudioHawk takes the boost back when you quit, turn it off, change the boost or switch devices. It can't stack up after a crash either
+
+### Changed
+- Centre Punch is rebuilt with four controls. Thump shapes the kick and chest hit, Snap shapes the beater click and snare crack, Sustain sets how long the low hits ring, and Contrast briefly ducks everything around each centre hit so it lands harder without getting louder. Your old Punch settings reset to the new defaults
+- The output limiter now rounds off short peaks with a soft clip before limiting, so a loud hit keeps its body instead of being turned down as a whole. Anything 4 dB or more below the ceiling passes untouched
+- Music and Mood use the new Centre Punch
+
+### Fixed
+- AudioHawk now quits cleanly when the system shuts down or you log out, so the speaker volume is always handed back
+
 ## 0.5.5b - 2026-12-07
 
 ### Fixed
