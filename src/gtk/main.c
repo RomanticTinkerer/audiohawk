@@ -7,7 +7,9 @@
 #include "updater.h"
 
 #include <adwaita.h>
+#include <glib-unix.h>
 #include <gtk/gtk.h>
+#include <signal.h>
 #include <string.h>
 
 #ifndef AUDIOHAWK_SOURCE_DIR
@@ -305,6 +307,14 @@ static void quit_app(Shell *shell)
         g_application_quit(G_APPLICATION(shell->app));
 }
 
+/* Logout and shutdown send SIGTERM: quit cleanly so Smart Boost hands the
+ * speaker volume back. */
+static gboolean on_sigterm(gpointer user_data)
+{
+    quit_app(user_data);
+    return G_SOURCE_REMOVE;
+}
+
 static void tray_show(gpointer user_data)
 {
     show_window(user_data);
@@ -460,6 +470,7 @@ static void on_activate(GtkApplication *app, gpointer user_data)
 
     if (!shell->tray)
         shell->tray = ah_tray_create(app, tray_show, tray_quit, tray_reset, shell);
+    g_unix_signal_add(SIGTERM, on_sigterm, shell);
 
     AdwToastOverlay *toasts = ADW_TOAST_OVERLAY(adw_toast_overlay_new());
     shell->toasts = toasts;
