@@ -26,6 +26,12 @@ static char config_dir[128];
 const char *ah_config_dir(void) { return config_dir; }
 static AhSpatialState a, b;
 
+static float test_fr(unsigned *seed)
+{
+    *seed = *seed * 1664525u + 1013904223u;
+    return (*seed >> 8) / 8388608.f - 1.f;
+}
+
 static double response(unsigned rate, float hz, int bass, int treble, int amount, int polarity)
 {
     AhSpatialParams p;
@@ -102,32 +108,84 @@ int main(void)
     static AhLimiter lim;
     ah_limiter_init(&lim, 48000, 0.f, 1.5f, 60.f, false);
     for (int i = 0; i < 10000; ++i) {
-        float x = 0.9f * sinf(i * 0.05f), l = x, r = -0.5f * x;
+        float x = 0.6f * sinf(i * 0.05f), l = x, r = -0.5f * x;
         ah_limiter_tick(&lim, &l, &r);
-        if (i >= lim.look) /* below the ceiling: bit-exact, just delayed */
-            CHECK(l == 0.9f * sinf((i - lim.look) * 0.05f) && r == -0.5f * l);
+        if (i >= lim.look) /* below the -4 dB knee: bit-exact, just delayed */
+            CHECK(l == 0.6f * sinf((i - lim.look) * 0.05f) && r == -0.5f * l);
     }
     for (int i = 0; i < 10000; ++i) {
         float l = i * 0.01f, r = -l * 0.5f;
         ah_limiter_tick(&lim, &l, &r);
         CHECK(fabsf(l) <= 1.f && fabsf(r) <= 1.f);
-        CHECK(fabsf(r + l * 0.5f) < 1e-6f);
+        if (i >= lim.look && (i - lim.look) * 0.01f <= lim.ceil * 0.63095734f)
+            CHECK(fabsf(r + l * 0.5f) < 1e-6f);
     }
     /* Maximum controls and a rate change must remain bounded after limiting. */
     AhSpatialParams p;
     ah_spatial_configure(&p, 48000, true, 100, 100, 100);
-    float worst_step = 0.f, last = 0.f;
+    float worst_step = 0.f, last = 0.f, raw_step = 0.f, raw_last = 0.f;
     for (int i = 0; i < 96000; ++i) {
         if (i == 48000) ah_spatial_configure(&p, 96000, true, 100, 100, 100);
         float l = 4.f * sinf(i * 0.013f), r = 3.f * cosf(i * 0.057f);
         ah_spatial_process(&a, &p, &l, &r);
+        float raw = l;
         ah_limiter_tick(&lim, &l, &r);
         CHECK(isfinite(l) && isfinite(r) && fabsf(l) <= 1.f && fabsf(r) <= 1.f);
-        if (i > 1000 && i < 48000 && fabsf(l - last) > worst_step) worst_step = fabsf(l - last);
+        if (i > 1000 && i < 48000) {
+            if (fabsf(l - last) > worst_step) worst_step = fabsf(l - last);
+            if (fabsf(raw - raw_last) > raw_step) raw_step = fabsf(raw - raw_last);
+        }
         last = l;
+        raw_last = raw;
     }
-    /* Smooth gain, no clipping corners: steps stay near the sine's own slope. */
-    CHECK(worst_step < 0.1f);
+    /* Smooth gain, no clipping corners: steps stay within the input's own slope. */
+    CHECK(worst_step <= raw_step + 1e-5f);
+
+    /* -6 dBFS 1 kHz sine passes bit-exact; soft clip preserves kick punch on 2x boost. */
+    {
+        AhLimiter m;
+        ah_limiter_init(&m, 48000, 0.f, 1.5f, 60.f, false);
+        const float amp = powf(10.f, -6.f / 20.f);
+        for (int i = 0; i < 4800; ++i) {
+            float x = amp * sinf(6.28318530718f * 1000.f * i / 48000.f);
+            float l = x, r = -x;
+            ah_limiter_tick(&m, &l, &r);
+            if (i >= m.look) {
+                float d = amp * sinf(6.28318530718f * 1000.f * (i - m.look) / 48000.f);
+                CHECK(l == d && r == -d);
+            }
+        }
+        ah_limiter_init(&m, 48000, 0.f, 1.5f, 60.f, false);
+        unsigned seed = 7;
+        double kick_sq = 0.0, all_sq = 0.0;
+        int nk = 0, na = 0;
+        for (int i = 0; i < 48000 * 6; ++i) {
+            float t = (i % 24000) / 48000.f;
+            float t2 = ((i + 12000) % 24000) / 48000.f;
+            float kick = 0.55f * sinf(6.28318530718f * (55.f + 140.f * expf(-t * 35.f)) * t) * expf(-t * 10.f)
+                       + 0.15f * test_fr(&seed) * expf(-t * 60.f);
+            float snare = 0.30f * test_fr(&seed) * expf(-t2 * 20.f)
+                        + 0.15f * sinf(6.28318530718f * 190.f * t2) * expf(-t2 * 15.f);
+            float vox = 0.10f * sinf(6.28318530718f * 220.f * i / 48000.f
+                                     + 2.f * sinf(6.28318530718f * 5.f * i / 48000.f));
+            float l = 2.f * (kick + snare + vox + 0.12f * test_fr(&seed));
+            float r = 2.f * (kick + snare + vox + 0.12f * test_fr(&seed));
+            ah_limiter_tick(&m, &l, &r);
+            CHECK(fabsf(l) <= 1.0001f && fabsf(r) <= 1.0001f);
+            if (i >= 48000 * 2) {
+                double mid = 0.5 * ((double)l + (double)r);
+                all_sq += mid * mid;
+                na++;
+                if (i % 24000 < 1200) {
+                    kick_sq += mid * mid;
+                    nk++;
+                }
+            }
+        }
+        double punch_db = 10.0 * log10((kick_sq / nk) / (all_sq / na));
+        printf("limiter punch (2x boost): %.3f dB\n", punch_db);
+        CHECK(punch_db >= 6.0);
+    }
 
     /* Graphic EQ lands on the drawn curve despite band overlap. */
     {

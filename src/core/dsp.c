@@ -255,15 +255,28 @@ void ah_limiter_init(AhLimiter *m, uint32_t rate, float ceil_db, float look_ms,
     m->sum = m->look;
 }
 
+/* The knee sits 4 dB under the ceiling, worked out per call because the
+ * Advanced Limiter moves its ceiling while running. */
+static inline float soft_clip(float x, float ceil)
+{
+    const float k = ceil * 0.63095734f;
+    const float ax = fabsf(x);
+    if (ax <= k)
+        return x;
+    const float span = ceil - k;
+    const float y = k + span * tanhf((ax - k) / span);
+    return x < 0.f ? -y : y;
+}
+
 /*
- * Gain = moving average (length L) of a min-hold (length L) of the needed gain,
- * audio delayed by L. Every box tap that covers a peak is at or below its need,
- * so the peak lands under the ceiling with a smooth L-sample attack and no
- * waveshaping. Flat input below the ceiling passes bit-exact.
+ * Soft clip above the -4 dB knee so short overs round off instead of ducking
+ * the whole hit, then gain = moving average (length L) of a min-hold (length L)
+ * of the needed gain, audio delayed by L. Flat input <= knee passes bit-exact.
  */
 void ah_limiter_tick(AhLimiter *m, float *left, float *right)
 {
-    const float xl = *left, xr = *right;
+    const float xl = soft_clip(*left, m->ceil);
+    const float xr = soft_clip(*right, m->ceil);
     float pk = fmaxf(fabsf(xl), fabsf(xr));
     if (m->true_peak) {
         /* 4-tap half-sample estimate between the two previous samples. */
