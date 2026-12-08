@@ -381,11 +381,12 @@ static const AhAdvMeta k_meta[AH_ADV_SLOTS] = {
         { "presence_freq", "Presence Frequency", "Hz", 800, 5000, 50, 2500 },
         { "presence", "Centre Presence", "dB", -6, 9, 0.5f, 2 } } },
     [AH_ADV_CENTRE_PUNCH] = { "centre_punch", "Centre Punch",
-        "Sharpens the hits in the centre, like kick and snare, and leaves the sides alone",
+        "Makes centre hits like kick and snare land harder: thump for the body, snap for the crack, contrast to clear room around each hit",
         "view-curve", {
-        { "attack", "Punch", "%", 0, 100, 5, 40 },
-        { "sustain", "Sustain", "%", -100, 100, 5, 0 },
-        { "focus", "Focus Below", "Hz", 60, 2000, 10, 250 } } },
+        { "thump", "Thump", "%", 0, 100, 5, 80 },
+        { "snap", "Snap", "%", 0, 100, 5, 50 },
+        { "sustain", "Sustain", "%", -100, 100, 5, -30 },
+        { "contrast", "Contrast", "dB", 0, 9, 0.5f, 5 } } },
     [AH_ADV_CENTRE_ANCHOR] = { "centre_anchor", "Centre Anchor",
         "Keeps reverb, crossfeed and other Space effects out of the centre so it stays dry and solid",
         "bands", {
@@ -1322,7 +1323,11 @@ static void design_slot(AhAdvBank *b, int slot)
         break;
     case AH_ADV_CENTRE_PUNCH:
         design_transient(c, rate);
-        design_lowpass(&f[0], p[2], 0.707f, rate);
+        design_lowpass(&f[0], 150.f, 0.707f, rate);
+        design_bandpass(&f[1], 3000.f, 0.7f, rate);
+        c[5] = decay_ms(100.f, rate);
+        c[6] = p[3];
+        c[7] = tau_coeff(0.5f, rate);
         break;
     case AH_ADV_CENTRE_FOCUS:
         design_peaking(&f[0], p[2], 0.9f, p[3], rate);
@@ -1653,6 +1658,11 @@ static void dyn_band(const AhBq *f, const float *c, AhSlotMem *m, float *x, floa
     EACH_CH x[ch] += band[ch] * g;
 }
 
+static float transient_onset(const float *pk)
+{
+    return fmaxf(0.f, lin2db(pk[0] + 1e-4f) - lin2db(pk[1] + 1e-4f));
+}
+
 /* Onset = a peak detector running ahead of its own smoothed copy.
  * Tail = a long-release detector sitting above a short-release one.
  * Both are level ratios, so quiet and loud hits get the same treatment. */
@@ -1662,7 +1672,7 @@ static float transient_gain(float *pk, const float *c, float det, float attack, 
     pk[1] += c[1] * (pk[0] - pk[1]);
     pk[2] = fmaxf(det, pk[2] * c[2]);
     pk[3] = fmaxf(det, pk[3] * c[3]);
-    const float onset = fmaxf(0.f, lin2db(pk[0] + 1e-4f) - lin2db(pk[1] + 1e-4f));
+    const float onset = transient_onset(pk);
     const float tail = lin2db(pk[3] + 1e-4f) - lin2db(pk[2] + 1e-4f);
     const float want = clampf((onset * attack + tail * sustain) * 0.01f, -12.f, 12.f);
     pk[4] += c[4] * (want - pk[4]);
@@ -1766,12 +1776,22 @@ static void run_slot(AhAdvancedEngine *e, const AhAdvBank *b, int slot, float *l
         break;
     }
     case AH_ADV_CENTRE_PUNCH: {
-        /* Only the centre below the focus frequency is shaped. The rest of the
-         * centre and all of the sides pass through untouched. */
+        /* Shape thump (<150 Hz) and snap (~3 kHz) in the centre, and dip
+         * everything else briefly on centre onsets so hits clear room without raising peaks. */
         const float mid = 0.5f * (x[0] + x[1]);
-        const float side = 0.5f * (x[0] - x[1]);
+        float side = 0.5f * (x[0] - x[1]);
         const float lo = bq_run(&f[0], &m->z[0][0], mid);
-        const float out = mid + lo * (transient_gain(m->env, c, fabsf(lo), p[0], p[1]) - 1.f);
+        const float hi = bq_run(&f[1], &m->z[0][1], mid);
+        const float gt = transient_gain(&m->env[0], c, fabsf(lo), p[0], p[2]);
+        const float gs = transient_gain(&m->env[5], c, fabsf(hi), p[1], 0.f);
+        const float onset = transient_onset(&m->env[0]) + transient_onset(&m->env[5]);
+        const float dip = clampf(onset / 3.f, 0.f, 1.f);
+        m->env[10] = fmaxf(dip, m->env[10] * c[5]);
+        m->env[11] += (m->env[10] > m->env[11] ? c[7] : c[4]) * (m->env[10] - m->env[11]);
+        const float duck = c[6] > 0.f ? db2lin(-c[6] * m->env[11]) : 1.f;
+        const float rest = mid - lo - hi;
+        const float out = lo * gt + hi * gs + rest * duck;
+        side *= duck;
         x[0] = out + side;
         x[1] = out - side;
         break;

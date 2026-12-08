@@ -1,4 +1,5 @@
 #include "audiohawk/advanced.h"
+#include "audiohawk/dsp.h"
 #include "audiohawk/effects.h"
 #include "audiohawk/profiles.h"
 
@@ -56,6 +57,12 @@ static float frand(unsigned *s)
 {
     *s = *s * 1664525u + 1013904223u;
     return ((float)(*s >> 8) / (float)(1 << 24)) * 2.f - 1.f;
+}
+
+static float saw(double f, int i)
+{
+    const double p = fmod(f * (double)i / 48000.0, 1.0);
+    return (float)(2.0 * p - 1.0);
 }
 
 static void make_signal(void)
@@ -439,6 +446,7 @@ int main(int argc, char **argv)
         sweep_run(&cs, a);
         cs.on[AH_ADV_CENTRE_FOCUS] = false;
         cs.on[AH_ADV_CENTRE_PUNCH] = true;
+        cs.param[AH_ADV_CENTRE_PUNCH][3] = 0.f; /* contrast = 0 leaves sides untouched */
         sweep_run(&cs, d);
         for (int i = 0; i < SW_N; ++i) {
             const float side = sw_x[0][i] - sw_x[1][i];
@@ -536,6 +544,79 @@ int main(int argc, char **argv)
         CHECK(boost_mono > boost_noise);
 
         make_signal();
+    }
+
+    /* Punch-survives-limiter check: 8 s at 48 kHz, 2x hot mix with wide guitars into 0 dB limiter. */
+    {
+        const int pn = 48000 * 8;
+        float *pl = malloc((size_t)pn * sizeof(float));
+        float *pr = malloc((size_t)pn * sizeof(float));
+        CHECK(pl && pr);
+        double punch_db[2] = { 0.0, 0.0 };
+        double loud_db[2] = { 0.0, 0.0 };
+        for (int on = 0; on < 2; ++on) {
+            unsigned seed = 7;
+            float lp1 = 0.f, lp2 = 0.f;
+            for (int i = 0; i < pn; ++i) {
+                const float t = (float)(i % 24000) / 48000.f;
+                const float t2 = (float)((i + 12000) % 24000) / 48000.f;
+                const float kick =
+                    0.5f * sinf(6.28318530718f * (55.f + 140.f * expf(-t * 35.f)) * t) *
+                        expf(-t * 10.f) +
+                    0.12f * frand(&seed) * expf(-t * 60.f);
+                const float snare = 0.28f * frand(&seed) * expf(-t2 * 20.f) +
+                                    0.14f * sinf(6.28318530718f * 190.f * t2) * expf(-t2 * 15.f);
+                const float vox =
+                    0.10f * sinf(6.28318530718f * 220.f * (float)i / 48000.f +
+                                 2.f * sinf(6.28318530718f * 5.f * (float)i / 48000.f));
+                const float bass = 0.15f * sinf(6.28318530718f * 55.f * (float)i / 48000.f);
+                lp1 += 0.15f * (saw(146.8, i) + saw(147.5, i) - lp1);
+                lp2 += 0.15f * (saw(196.0, i) + saw(110.3, i) - lp2);
+                const float dry = kick + snare + vox + bass;
+                pl[i] = 2.f * (dry + 0.16f * lp1 + 0.04f * frand(&seed));
+                pr[i] = 2.f * (dry + 0.16f * lp2 + 0.04f * frand(&seed));
+            }
+            if (on) {
+                AhAdvancedEngine *pe = ah_advanced_create();
+                CHECK(pe);
+                AhAdvancedState ps;
+                ah_advanced_defaults(&ps);
+                ps.on[AH_ADV_CENTRE_PUNCH] = true;
+                ah_advanced_apply(pe, &ps, 48000);
+                for (int i = 0; i < pn; i += 512)
+                    ah_advanced_process_block(pe, pl + i, pr + i,
+                                              (uint32_t)(i + 512 <= pn ? 512 : pn - i), 48000);
+                ah_advanced_destroy(pe);
+            }
+            AhLimiter lim;
+            ah_limiter_init(&lim, 48000, 0.f, 1.5f, 60.f, false);
+            for (int i = 0; i < pn; ++i)
+                ah_limiter_tick(&lim, &pl[i], &pr[i]);
+
+            double hit_e = 0.0, all_e = 0.0;
+            int hit_n = 0, all_n = 0;
+            for (int i = 48000 * 2; i < pn; ++i) {
+                const double e = 0.5 * ((double)pl[i] * pl[i] + (double)pr[i] * pr[i]);
+                all_e += e;
+                all_n++;
+                const int ph = i % 24000;
+                if (ph < 1440 || (ph >= 12000 && ph < 13440)) {
+                    hit_e += e;
+                    hit_n++;
+                }
+            }
+            punch_db[on] = 10.0 * log10((hit_e / hit_n) / (all_e / all_n));
+            loud_db[on] = 10.0 * log10(all_e / all_n);
+        }
+        free(pl);
+        free(pr);
+        if (argc > 1 && strcmp(argv[1], "-v") == 0) {
+            printf("punch off=%.3f dB on=%.3f dB delta=%+.3f dB | loud off=%.3f dB on=%.3f dB delta=%+.3f dB\n",
+                   punch_db[0], punch_db[1], punch_db[1] - punch_db[0],
+                   loud_db[0], loud_db[1], loud_db[1] - loud_db[0]);
+        }
+        CHECK(punch_db[1] - punch_db[0] >= 0.8);
+        CHECK(loud_db[1] - loud_db[0] >= -2.0);
     }
 
     /* Pass -v to print how much each control moves the sound. */
