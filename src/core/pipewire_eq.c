@@ -20,6 +20,8 @@
 #include <pipewire/filter.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/props.h>
+#include <spa/param/route.h>
+#include <spa/pod/builder.h>
 #include <spa/pod/parser.h>
 #include <spa/utils/result.h>
 
@@ -78,6 +80,9 @@ typedef struct {
     char name[256];
     char media_class[64];
     int priority;
+    uint32_t device_id;
+    int card_profile_device;
+    bool has_device_route;
 } AhNode;
 
 typedef struct {
@@ -139,6 +144,19 @@ struct AhPipewireEq {
     char default_sink[256];
     char hardware_sink[256];
     uint32_t hardware_sink_id;
+
+    struct pw_proxy *hw_proxy;
+    struct spa_hook hw_listener;
+    uint32_t hw_node_id;
+    uint32_t hw_dev_id;
+    int hw_card_dev;
+    int32_t hw_route_idx;
+    float hw_vol[SPA_AUDIO_MAX_CHANNELS];
+    uint32_t hw_n_vols;
+    bool hw_vol_valid;
+    _Atomic float hw_part;
+    float hw_boost_target;
+    float hw_undo_pending;
 
     /* Double-buffered coeffs; dsp_lock serializes writers, busy guards the RT read. */
     AhDspBank banks[2];
@@ -256,6 +274,12 @@ static float glide(float g, float target, float k)
     return (n == g || fabsf(target - n) < 1e-6f) ? target : n;
 }
 
+static float fx_boost_ratio(const AhEffectsState *fx)
+{
+    float b = fx->volume_boost / 100.f;
+    return b < 1.f ? 1.f : (b > 2.f ? 2.f : b);
+}
+
 static void rebuild_dsp_locked(AhPipewireEq *eq, uint32_t rate)
 {
     AhEffectsState fx = eq->fx;
@@ -337,11 +361,11 @@ static void rebuild_dsp_locked(AhPipewireEq *eq, uint32_t rate)
     b->pre_gain = (float)pow(10.0, -peak / 20.0);
 
     b->lev_on = fx.volume_leveler;
-    b->volume_gain = fx.volume_boost / 100.f;
+    const float boost = fx_boost_ratio(&fx);
+    const float hw = atomic_load(&eq->hw_part);
+    b->volume_gain = boost / (hw > 1.f ? hw : 1.f);
     if (b->volume_gain < 1.f)
         b->volume_gain = 1.f;
-    if (b->volume_gain > 2.f)
-        b->volume_gain = 2.f;
     b->k_det = tc(0.4, rate);
     b->k_dn = tc(1.0, rate);
     b->k_up = tc(3.0, rate);
@@ -408,6 +432,10 @@ static void remove_ports_for_node(AhPipewireEq *eq, uint32_t node_id)
     eq->n_ports = w;
 }
 
+static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync);
+static void destroy_hw_proxy(AhPipewireEq *eq);
+static void hw_boost_file_save(float hw_part);
+
 static void remove_node(AhPipewireEq *eq, uint32_t id)
 {
     remove_ports_for_node(eq, id);
@@ -431,6 +459,15 @@ static void remove_node(AhPipewireEq *eq, uint32_t id)
     }
     if (eq->hardware_sink_id == id)
         eq->hardware_sink_id = 0;
+    if ((eq->hw_node_id && eq->hw_node_id == id) ||
+        (eq->hw_dev_id && eq->hw_dev_id == id)) {
+        /* Sink or device vanished; drop proxy so it won't undo onto another sink. */
+        destroy_hw_proxy(eq);
+        atomic_store(&eq->hw_part, 1.f);
+        eq->hw_boost_target = 1.f;
+        hw_boost_file_save(1.f);
+        rebuild_dsp(eq);
+    }
 }
 
 /* EasyEffects-style exclusions: meters, notifications, speech, foreign targets. */
@@ -528,6 +565,19 @@ static void add_or_update_node(AhPipewireEq *eq, uint32_t id, const struct spa_d
     const char *mclass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
     const char *serial_s = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
     const char *prio_s = spa_dict_lookup(props, PW_KEY_PRIORITY_SESSION);
+    const char *dev_s = spa_dict_lookup(props, PW_KEY_DEVICE_ID);
+    const char *cdev_s = spa_dict_lookup(props, "card.profile.device");
+    /* The registry leaves card.profile.device out, but ACP builds the object
+     * path from it: "alsa:acp:<card>:<profile device>:playback". */
+    const char *path = spa_dict_lookup(props, PW_KEY_OBJECT_PATH);
+    if (!cdev_s && path && strncmp(path, "alsa:acp:", 9) == 0) {
+        const char *end = strrchr(path, ':');
+        const char *start = end;
+        while (start > path && start[-1] != ':')
+            --start;
+        if (end && start < end && start > path + 9)
+            cdev_s = start;
+    }
 
     if (!name || !mclass)
         return;
@@ -545,6 +595,11 @@ static void add_or_update_node(AhPipewireEq *eq, uint32_t id, const struct spa_d
     snprintf(n->media_class, sizeof(n->media_class), "%s", mclass);
     n->serial = serial_s ? strtoull(serial_s, NULL, 10) : 0;
     n->priority = prio_s ? atoi(prio_s) : 0;
+    n->has_device_route = dev_s && dev_s[0] && cdev_s && cdev_s[0];
+    n->device_id = n->has_device_route ? (uint32_t)strtoul(dev_s, NULL, 10) : 0;
+    n->card_profile_device = n->has_device_route ? atoi(cdev_s) : -1;
+    if (n->device_id == 0)
+        n->has_device_route = false;
 
     if (strcmp(name, AH_NODE_NAME) == 0) {
         eq->sink_id = id;
@@ -645,8 +700,11 @@ static int on_metadata_property(void *data, uint32_t id, const char *key,
                          * ponytail: full re-arm drops audio briefly; relink only the filter
                          * output if that gap gets noticed. */
                         if (strcmp(eq->hardware_sink, name) != 0) {
+                            sync_hw_boost_locked(eq, 1.f, false);
+                            destroy_hw_proxy(eq);
                             snprintf(eq->hardware_sink, sizeof(eq->hardware_sink), "%s", name);
                             eq->hardware_sink_id = 0;
+                            rebuild_dsp(eq);
                         }
                     }
                 }
@@ -906,6 +964,64 @@ static uint32_t resolve_hardware_sink(AhPipewireEq *eq)
     return best;
 }
 
+static float hw_boost_file_load(void)
+{
+    char path[640];
+    snprintf(path, sizeof(path), "%s/hw_boost", ah_config_dir());
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 1.f;
+    float v = 1.f;
+    if (fscanf(f, "%f", &v) != 1 || !isfinite(v) || v < 1.f || v > 2.f)
+        v = 1.f;
+    fclose(f);
+    return v;
+}
+
+static void hw_boost_file_save(float hw_part)
+{
+    char path[640];
+    snprintf(path, sizeof(path), "%s/hw_boost", ah_config_dir());
+    if (hw_part <= 1.0001f) {
+        unlink(path);
+        return;
+    }
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    fprintf(f, "%.6f\n", hw_part);
+    fclose(f);
+}
+
+static bool parse_props_volumes(const struct spa_pod *param,
+                                float *vols_out, uint32_t max_vols,
+                                uint32_t *n_vols_out, bool *mute_inout)
+{
+    uint32_t csize = 0, ctype = 0, n_vols = 0;
+    const void *vols_ptr = NULL;
+    bool mute = mute_inout ? *mute_inout : false;
+
+    if (spa_pod_parse_object(param,
+                             SPA_TYPE_OBJECT_Props, NULL,
+                             SPA_PROP_channelVolumes,
+                             SPA_POD_OPT_Array(&csize, &ctype, &n_vols, &vols_ptr),
+                             SPA_PROP_mute, SPA_POD_OPT_Bool(&mute)) < 0)
+        return false;
+
+    if (mute_inout)
+        *mute_inout = mute;
+
+    *n_vols_out = 0;
+    if (vols_ptr && ctype == SPA_TYPE_Float && csize == sizeof(float) && n_vols >= 1) {
+        const float *vols = vols_ptr;
+        uint32_t n = n_vols < max_vols ? n_vols : max_vols;
+        for (uint32_t i = 0; i < n; ++i)
+            vols_out[i] = vols[i];
+        *n_vols_out = n;
+    }
+    return true;
+}
+
 static void on_sink_param(void *data, int seq, uint32_t id, uint32_t index,
                           uint32_t next, const struct spa_pod *param)
 {
@@ -916,24 +1032,236 @@ static void on_sink_param(void *data, int seq, uint32_t id, uint32_t index,
     if (id != SPA_PARAM_Props || !param)
         return;
 
-    uint32_t csize = 0, ctype = 0, n_vols = 0;
-    const void *vols_ptr = NULL;
+    float vols[2];
+    uint32_t n_vols = 0;
     bool mute = eq->sink_mute;
-    if (spa_pod_parse_object(param,
-                             SPA_TYPE_OBJECT_Props, NULL,
-                             SPA_PROP_channelVolumes,
-                             SPA_POD_OPT_Array(&csize, &ctype, &n_vols, &vols_ptr),
-                             SPA_PROP_mute, SPA_POD_OPT_Bool(&mute)) < 0)
+    if (!parse_props_volumes(param, vols, 2, &n_vols, &mute))
         return;
 
-    if (vols_ptr && ctype == SPA_TYPE_Float && csize == sizeof(float) && n_vols >= 1) {
-        const float *vols = vols_ptr;
+    if (n_vols >= 1) {
         eq->sink_vol[0] = vols[0];
         eq->sink_vol[1] = n_vols >= 2 ? vols[1] : vols[0];
     }
     eq->sink_mute = mute;
     atomic_store(&eq->sink_gain_l, eq->sink_mute ? 0.f : eq->sink_vol[0]);
     atomic_store(&eq->sink_gain_r, eq->sink_mute ? 0.f : eq->sink_vol[1]);
+}
+
+static int set_hw_volumes(AhPipewireEq *eq, const float *vols, uint32_t n_vols)
+{
+    if (!eq->hw_proxy || eq->hw_route_idx < 0 || n_vols == 0 ||
+        n_vols > SPA_AUDIO_MAX_CHANNELS || atomic_load(&eq->disconnected))
+        return -1;
+
+    uint8_t buf[512];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    struct spa_pod_frame f[2];
+    spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_ParamRoute, SPA_PARAM_Route);
+    spa_pod_builder_prop(&b, SPA_PARAM_ROUTE_index, 0);
+    spa_pod_builder_int(&b, eq->hw_route_idx);
+    spa_pod_builder_prop(&b, SPA_PARAM_ROUTE_device, 0);
+    spa_pod_builder_int(&b, eq->hw_card_dev);
+    spa_pod_builder_prop(&b, SPA_PARAM_ROUTE_props, 0);
+    spa_pod_builder_push_object(&b, &f[1], SPA_TYPE_OBJECT_Props, SPA_PARAM_Route);
+    spa_pod_builder_prop(&b, SPA_PROP_channelVolumes, 0);
+    spa_pod_builder_array(&b, sizeof(float), SPA_TYPE_Float, n_vols, vols);
+    spa_pod_builder_pop(&b, &f[1]);
+    spa_pod_builder_prop(&b, SPA_PARAM_ROUTE_save, 0);
+    spa_pod_builder_bool(&b, true);
+    const struct spa_pod *pod = spa_pod_builder_pop(&b, &f[0]);
+    if (!pod)
+        return -1;
+
+    return pw_device_set_param((struct pw_device *)eq->hw_proxy, SPA_PARAM_Route, 0, pod);
+}
+
+static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync)
+{
+    want_b = want_b < 1.f ? 1.f : (want_b > 2.f ? 2.f : want_b);
+
+    const float cur_part = atomic_load(&eq->hw_part);
+    if (want_b <= 1.0001f && cur_part <= 1.0001f) {
+        eq->hw_boost_target = 1.f;
+        return;
+    }
+    if (!eq->hw_proxy || !eq->hw_vol_valid || eq->hw_n_vols == 0 || eq->hw_route_idx < 0) {
+        if (want_b <= 1.0001f)
+            eq->hw_boost_target = 1.f;
+        return;
+    }
+    if (fabsf(want_b - eq->hw_boost_target) < 1e-4f)
+        return;
+
+    float base_vol[SPA_AUDIO_MAX_CHANNELS];
+    float max_v = 0.f;
+    for (uint32_t i = 0; i < eq->hw_n_vols; ++i) {
+        float v = eq->hw_vol[i] / (cur_part > 1.f ? cur_part : 1.f);
+        if (v < 0.f)
+            v = 0.f;
+        base_vol[i] = v;
+        if (v > max_v)
+            max_v = v;
+    }
+
+    float new_part = 1.f;
+    if (want_b > 1.0001f && max_v > 1e-4f) {
+        const float headroom = 1.f / max_v;
+        new_part = want_b < headroom ? want_b : headroom;
+        if (new_part < 1.001f)
+            new_part = 1.f;
+    }
+
+    float new_vol[SPA_AUDIO_MAX_CHANNELS];
+    bool changed = false;
+    for (uint32_t i = 0; i < eq->hw_n_vols; ++i) {
+        float v = base_vol[i] * new_part;
+        if (new_part > 1.f && v > 1.f)
+            v = 1.f;
+        new_vol[i] = v;
+        if (fabsf(v - eq->hw_vol[i]) > 1e-5f)
+            changed = true;
+    }
+
+    const bool raising = new_part > cur_part + 1e-5f;
+    if (raising) {
+        /* Lower digital boost first so raising hardware never causes a loud burst. */
+        atomic_store(&eq->hw_part, new_part);
+        rebuild_dsp(eq);
+    }
+
+    if (changed) {
+        if (set_hw_volumes(eq, new_vol, eq->hw_n_vols) < 0) {
+            if (raising) {
+                atomic_store(&eq->hw_part, cur_part);
+                rebuild_dsp(eq);
+            }
+            return;
+        }
+        for (uint32_t i = 0; i < eq->hw_n_vols; ++i)
+            eq->hw_vol[i] = new_vol[i];
+        if (can_sync)
+            core_sync(eq);
+    }
+
+    if (!raising) {
+        /* Lower hardware volume first, then raise digital gain. */
+        atomic_store(&eq->hw_part, new_part);
+        rebuild_dsp(eq);
+    }
+
+    eq->hw_boost_target = want_b;
+    hw_boost_file_save(new_part);
+}
+
+static void on_hw_param(void *data, int seq, uint32_t id, uint32_t index,
+                        uint32_t next, const struct spa_pod *param)
+{
+    AhPipewireEq *eq = data;
+    (void)seq;
+    (void)index;
+    (void)next;
+    if (id != SPA_PARAM_Route || !param)
+        return;
+
+    int32_t ridx = -1, rdev = -1;
+    uint32_t dir = 0;
+    const struct spa_pod *props = NULL;
+    if (spa_pod_parse_object(param,
+                             SPA_TYPE_OBJECT_ParamRoute, NULL,
+                             SPA_PARAM_ROUTE_index, SPA_POD_Int(&ridx),
+                             SPA_PARAM_ROUTE_direction, SPA_POD_Id(&dir),
+                             SPA_PARAM_ROUTE_device, SPA_POD_Int(&rdev),
+                             SPA_PARAM_ROUTE_props, SPA_POD_OPT_Pod(&props)) < 0)
+        return;
+    if (dir != SPA_DIRECTION_OUTPUT || rdev != eq->hw_card_dev || !props)
+        return;
+
+    float vols[SPA_AUDIO_MAX_CHANNELS];
+    uint32_t n_vols = 0;
+    if (!parse_props_volumes(props, vols, SPA_AUDIO_MAX_CHANNELS, &n_vols, NULL) ||
+        n_vols == 0)
+        return;
+
+    const bool first = !eq->hw_vol_valid;
+    const bool route_changed = eq->hw_route_idx >= 0 && eq->hw_route_idx != ridx;
+    eq->hw_route_idx = ridx;
+    for (uint32_t i = 0; i < n_vols; ++i)
+        eq->hw_vol[i] = vols[i];
+    eq->hw_n_vols = n_vols;
+    eq->hw_vol_valid = true;
+
+    if (!first && !route_changed)
+        return;
+
+    if (route_changed) {
+        atomic_store(&eq->hw_part, 1.f);
+        eq->hw_boost_target = 1.f;
+        hw_boost_file_save(1.f);
+        if (!(eq->enabled && eq->fx.volume_boost > 100))
+            rebuild_dsp(eq);
+    } else if (eq->hw_undo_pending > 1.0001f) {
+        atomic_store(&eq->hw_part, eq->hw_undo_pending);
+        eq->hw_boost_target = 0.f;
+        eq->hw_undo_pending = 1.f;
+        rebuild_dsp(eq);
+    }
+
+    if (eq->enabled && eq->fx.volume_boost > 100)
+        sync_hw_boost_locked(eq, fx_boost_ratio(&eq->fx), false);
+    else if (atomic_load(&eq->hw_part) > 1.0001f)
+        sync_hw_boost_locked(eq, 1.f, false);
+}
+
+static const struct pw_device_events hw_events = {
+    PW_VERSION_DEVICE_EVENTS,
+    .param = on_hw_param,
+};
+
+static void destroy_hw_proxy(AhPipewireEq *eq)
+{
+    if (!eq->hw_proxy)
+        return;
+    spa_hook_remove(&eq->hw_listener);
+    memset(&eq->hw_listener, 0, sizeof(eq->hw_listener));
+    pw_proxy_destroy(eq->hw_proxy);
+    eq->hw_proxy = NULL;
+    eq->hw_node_id = 0;
+    eq->hw_dev_id = 0;
+    eq->hw_card_dev = -1;
+    eq->hw_route_idx = -1;
+    eq->hw_n_vols = 0;
+    eq->hw_vol_valid = false;
+    memset(eq->hw_vol, 0, sizeof(eq->hw_vol));
+}
+
+static void bind_hardware_sink_locked(AhPipewireEq *eq, uint32_t id, bool can_sync)
+{
+    AhNode *n = id ? find_node_id(eq, id) : NULL;
+    const bool ok = n && n->has_device_route && eq->registry;
+    if (ok && eq->hw_proxy && eq->hw_node_id == id &&
+        eq->hw_dev_id == n->device_id && eq->hw_card_dev == n->card_profile_device)
+        return;
+
+    if (eq->hw_proxy) {
+        sync_hw_boost_locked(eq, 1.f, can_sync);
+        destroy_hw_proxy(eq);
+    }
+    if (!ok)
+        return;
+
+    eq->hw_proxy = pw_registry_bind(eq->registry, n->device_id,
+                                    PW_TYPE_INTERFACE_Device, PW_VERSION_DEVICE, 0);
+    if (!eq->hw_proxy)
+        return;
+    eq->hw_node_id = id;
+    eq->hw_dev_id = n->device_id;
+    eq->hw_card_dev = n->card_profile_device;
+    eq->hw_route_idx = -1;
+    pw_proxy_add_object_listener(eq->hw_proxy, &eq->hw_listener, &hw_events, eq);
+    pw_device_subscribe_params((struct pw_device *)eq->hw_proxy,
+                               (uint32_t[]){SPA_PARAM_Route}, 1);
+    if (can_sync)
+        core_sync(eq);
 }
 
 static const struct pw_node_events sink_events = {
@@ -1234,6 +1562,8 @@ static int connect_graph(AhPipewireEq *eq)
         return -1;
     }
 
+    bind_hardware_sink_locked(eq, eq->hardware_sink_id, true);
+
     /* Wait for hardware ports. */
     for (int i = 0; i < 50; ++i) {
         if (count_node_ports(eq, eq->hardware_sink_id, "in") >= 2)
@@ -1264,6 +1594,9 @@ static void teardown_graph(AhPipewireEq *eq)
 {
     const bool alive = eq->core && !atomic_load(&eq->disconnected);
 
+    if (alive)
+        sync_hw_boost_locked(eq, 1.f, true);
+
     /* Clear metadata targets so WirePlumber returns streams to the real default. */
     if (alive)
         unroute_streams(eq);
@@ -1284,6 +1617,7 @@ static void teardown_graph(AhPipewireEq *eq)
     }
 
     destroy_sink_proxy(eq, alive);
+    destroy_hw_proxy(eq);
 
     if (alive)
         core_sync(eq);
@@ -1306,6 +1640,8 @@ static int arm_graph(AhPipewireEq *eq)
         return -1;
     if (connect_graph(eq) != 0)
         return -1;
+
+    sync_hw_boost_locked(eq, fx_boost_ratio(&eq->fx), true);
 
     /*
      * EasyEffects pattern: never steal default.audio.sink.
@@ -1371,6 +1707,14 @@ static void disconnect_pw(AhPipewireEq *eq)
     eq->n_links = 0;
 
     destroy_sink_proxy(eq, true);
+    {
+        const float cur_part = atomic_load(&eq->hw_part);
+        if (cur_part > 1.0001f)
+            eq->hw_undo_pending = cur_part;
+        atomic_store(&eq->hw_part, 1.f);
+        eq->hw_boost_target = 1.f;
+    }
+    destroy_hw_proxy(eq);
 
     if (eq->metadata) {
         spa_hook_remove(&eq->metadata_listener);
@@ -1445,8 +1789,17 @@ static int connect_pw(AhPipewireEq *eq)
         core_sync(eq);
     }
 
-    if (!eq->hardware_sink[0])
-        (void)resolve_hardware_sink(eq);
+    if (!eq->hardware_sink[0] && eq->default_sink[0] &&
+        strcmp(eq->default_sink, AH_NODE_NAME) != 0) {
+        snprintf(eq->hardware_sink, sizeof(eq->hardware_sink), "%s", eq->default_sink);
+    }
+    {
+        uint32_t hw_id = resolve_hardware_sink(eq);
+        if (hw_id) {
+            eq->hardware_sink_id = hw_id;
+            bind_hardware_sink_locked(eq, hw_id, true);
+        }
+    }
 
     pw_thread_loop_unlock(eq->loop);
     return 0;
@@ -1601,6 +1954,11 @@ AhPipewireEq *ah_pw_eq_create(void)
     eq->sink_mute = false;
     atomic_init(&eq->sink_gain_l, 1.f);
     atomic_init(&eq->sink_gain_r, 1.f);
+    atomic_init(&eq->hw_part, 1.f);
+    eq->hw_card_dev = -1;
+    eq->hw_route_idx = -1;
+    eq->hw_boost_target = 1.f;
+    eq->hw_undo_pending = hw_boost_file_load();
     ah_effects_defaults(&eq->fx);
     ah_advanced_defaults(&eq->adv_state);
     eq->adv = ah_advanced_create();
@@ -1624,10 +1982,15 @@ void ah_pw_eq_destroy(AhPipewireEq *eq)
     stop_recover_thread(eq);
 
     eq->want_enabled = false;
-    if (eq->enabled && eq->loop && eq->core && !atomic_load(&eq->disconnected)) {
+    if (eq->loop && eq->core && !atomic_load(&eq->disconnected)) {
         pw_thread_loop_lock(eq->loop);
-        eq->enabled = false;
-        teardown_graph(eq);
+        if (eq->enabled) {
+            eq->enabled = false;
+            teardown_graph(eq);
+        } else {
+            sync_hw_boost_locked(eq, 1.f, true);
+            destroy_hw_proxy(eq);
+        }
         pw_thread_loop_unlock(eq->loop);
     }
 
@@ -1669,8 +2032,16 @@ int ah_pw_eq_apply_effects(AhPipewireEq *eq, const AhEffectsState *fx)
 {
     if (!eq || !fx)
         return -1;
-    eq->fx = *fx;
-    ah_effects_clamp(&eq->fx);
+    if (eq->loop && eq->core && !atomic_load(&eq->disconnected)) {
+        pw_thread_loop_lock(eq->loop);
+        eq->fx = *fx;
+        ah_effects_clamp(&eq->fx);
+        sync_hw_boost_locked(eq, eq->enabled ? fx_boost_ratio(&eq->fx) : 1.f, true);
+        pw_thread_loop_unlock(eq->loop);
+    } else {
+        eq->fx = *fx;
+        ah_effects_clamp(&eq->fx);
+    }
     rebuild_dsp(eq);
     return 0;
 }
@@ -1740,8 +2111,8 @@ int ah_pw_eq_enable(AhPipewireEq *eq, bool enabled)
     }
 
     eq->enabled = false;
-    rebuild_dsp(eq);
     teardown_graph(eq);
+    rebuild_dsp(eq);
     set_err(eq, "");
     pw_thread_loop_unlock(eq->loop);
     return 0;
