@@ -52,6 +52,7 @@ void ah_geq_design(const AhEqBand *bands, int n, uint32_t rate, AhBiquad *out);
 
 /* Stereo-linked lookahead brickwall. Output is the input delayed by the lookahead. */
 #define AH_LIM_MAX 1024
+#define AH_LIM_KNEE 0.89125094f /* soft clip starts 1 dB under the ceiling */
 
 typedef struct {
     float ceil;     /* linear */

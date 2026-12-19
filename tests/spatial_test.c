@@ -122,14 +122,14 @@ int main(void)
     for (int i = 0; i < 10000; ++i) {
         float x = 0.6f * sinf(i * 0.05f), l = x, r = -0.5f * x;
         ah_limiter_tick(&lim, &l, &r);
-        if (i >= lim.look) /* below the -4 dB knee: bit-exact, just delayed */
+        if (i >= lim.look) /* below the -1 dB knee: bit-exact, just delayed */
             CHECK(l == 0.6f * sinf((i - lim.look) * 0.05f) && r == -0.5f * l);
     }
     for (int i = 0; i < 10000; ++i) {
         float l = i * 0.01f, r = -l * 0.5f;
         ah_limiter_tick(&lim, &l, &r);
         CHECK(fabsf(l) <= 1.f && fabsf(r) <= 1.f);
-        if (i >= lim.look && (i - lim.look) * 0.01f <= lim.ceil * 0.63095734f)
+        if (i >= lim.look && (i - lim.look) * 0.01f <= lim.ceil * AH_LIM_KNEE)
             CHECK(fabsf(r + l * 0.5f) < 1e-6f);
     }
     /* Maximum controls and a rate change must remain bounded after limiting. */

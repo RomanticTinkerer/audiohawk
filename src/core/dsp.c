@@ -255,11 +255,11 @@ void ah_limiter_init(AhLimiter *m, uint32_t rate, float ceil_db, float look_ms,
     m->sum = m->look;
 }
 
-/* The knee sits 4 dB under the ceiling, worked out per call because the
+/* The knee sits 1 dB under the ceiling, worked out per call because the
  * Advanced Limiter moves its ceiling while running. */
 static inline float soft_clip(float x, float ceil)
 {
-    const float k = ceil * 0.63095734f;
+    const float k = ceil * AH_LIM_KNEE;
     const float ax = fabsf(x);
     if (ax <= k)
         return x;
@@ -269,7 +269,7 @@ static inline float soft_clip(float x, float ceil)
 }
 
 /*
- * Soft clip above the -4 dB knee so short overs round off instead of ducking
+ * Soft clip above the -1 dB knee so short overs round off instead of ducking
  * the whole hit, then gain = moving average (length L) of a min-hold (length L)
  * of the needed gain, audio delayed by L. Flat input <= knee passes bit-exact.
  */
