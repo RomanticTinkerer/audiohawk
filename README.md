@@ -97,4 +97,4 @@ AudioHawk creates its own virtual audio output using PipeWire.
 
 When you enable the equalizer, your audio is routed through AudioHawk before reaching your speakers or headphones. This allows AudioHawk to apply your selected sound settings without changing your system's default audio device.
 
-You can close the dashboard without stopping AudioHawk. It continues
+You can close the dashboard without stopping AudioHawk. It continues running in the background with your sound settings applied. Use the tray icon or launch AudioHawk again to bring the dashboard back, and choose Quit from the menu to stop it.
