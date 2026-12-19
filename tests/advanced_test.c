@@ -546,15 +546,17 @@ int main(int argc, char **argv)
         make_signal();
     }
 
-    /* Punch-survives-limiter check: 8 s at 48 kHz, 2x hot mix with wide guitars into 0 dB limiter. */
+    /* Real-level punch check: 8 s at 48 kHz, a mix with wide guitars and no limiter,
+     * run dry, through default Centre Punch, then through Music's chain. Kick attack
+     * and body are the mid under 150 Hz, 0 to 30 ms and 100 to 300 ms after each kick. */
     {
         const int pn = 48000 * 8;
         float *pl = malloc((size_t)pn * sizeof(float));
         float *pr = malloc((size_t)pn * sizeof(float));
         CHECK(pl && pr);
-        double punch_db[2] = { 0.0, 0.0 };
-        double loud_db[2] = { 0.0, 0.0 };
-        for (int on = 0; on < 2; ++on) {
+        static const char *const what[5] = { "kick attack/body", "total", "body", "side", "side/mid" };
+        double v[3][5]; /* dry, punch, music; in dB, per sample */
+        for (int run = 0; run < 3; ++run) {
             unsigned seed = 7;
             float lp1 = 0.f, lp2 = 0.f;
             for (int i = 0; i < pn; ++i) {
@@ -573,50 +575,62 @@ int main(int argc, char **argv)
                 lp1 += 0.15f * (saw(146.8, i) + saw(147.5, i) - lp1);
                 lp2 += 0.15f * (saw(196.0, i) + saw(110.3, i) - lp2);
                 const float dry = kick + snare + vox + bass;
-                pl[i] = 2.f * (dry + 0.16f * lp1 + 0.04f * frand(&seed));
-                pr[i] = 2.f * (dry + 0.16f * lp2 + 0.04f * frand(&seed));
+                pl[i] = dry + 0.16f * lp1 + 0.04f * frand(&seed);
+                pr[i] = dry + 0.16f * lp2 + 0.04f * frand(&seed);
             }
-            if (on) {
+            if (run) {
                 AhAdvancedEngine *pe = ah_advanced_create();
                 CHECK(pe);
                 AhAdvancedState ps;
                 ah_advanced_defaults(&ps);
-                ps.on[AH_ADV_CENTRE_PUNCH] = true;
+                if (run == 1)
+                    ps.on[AH_ADV_CENTRE_PUNCH] = true;
+                else
+                    ah_advanced_apply_set(&ps, ah_profile_by_id(AH_PROFILE_MUSIC)->adv);
                 ah_advanced_apply(pe, &ps, 48000);
                 for (int i = 0; i < pn; i += 512)
                     ah_advanced_process_block(pe, pl + i, pr + i,
                                               (uint32_t)(i + 512 <= pn ? 512 : pn - i), 48000);
                 ah_advanced_destroy(pe);
             }
-            AhLimiter lim;
-            ah_limiter_init(&lim, 48000, 0.f, 1.5f, 60.f, false);
-            for (int i = 0; i < pn; ++i)
-                ah_limiter_tick(&lim, &pl[i], &pr[i]);
-
-            double hit_e = 0.0, all_e = 0.0;
-            int hit_n = 0, all_n = 0;
-            for (int i = 48000 * 2; i < pn; ++i) {
-                const double e = 0.5 * ((double)pl[i] * pl[i] + (double)pr[i] * pr[i]);
-                all_e += e;
-                all_n++;
+            AhBiquad lp;
+            AhBiquadMem lm = { 0.0, 0.0 };
+            ah_bq_lowpass(&lp, 150.0, 0.707, 48000);
+            double e[4] = { 0.0, 0.0, 0.0, 0.0 }; /* attack, body, mid, side */
+            for (int i = 0; i < pn; ++i) {
+                const double mid = 0.5 * ((double)pl[i] + pr[i]);
+                const double side = 0.5 * ((double)pl[i] - pr[i]);
+                const double lo = ah_bq_run(&lp, &lm, mid);
                 const int ph = i % 24000;
-                if (ph < 1440 || (ph >= 12000 && ph < 13440)) {
-                    hit_e += e;
-                    hit_n++;
-                }
+                if (i < 48000 * 2)
+                    continue;
+                e[0] += ph < 1440 ? lo * lo : 0.0;
+                e[1] += ph >= 4800 && ph < 14400 ? lo * lo : 0.0;
+                e[2] += mid * mid;
+                e[3] += side * side;
             }
-            punch_db[on] = 10.0 * log10((hit_e / hit_n) / (all_e / all_n));
-            loud_db[on] = 10.0 * log10(all_e / all_n);
+            /* 12 kicks in the 6 s measured. */
+            v[run][0] = 10.0 * log10((e[0] / 1440.0) / (e[1] / 9600.0));
+            v[run][1] = 10.0 * log10((e[2] + e[3]) / (pn - 48000 * 2));
+            v[run][2] = 10.0 * log10(e[1] / (12 * 9600.0));
+            v[run][3] = 10.0 * log10(e[3] / (pn - 48000 * 2));
+            v[run][4] = 10.0 * log10(e[3] / e[2]);
         }
         free(pl);
         free(pr);
-        if (argc > 1 && strcmp(argv[1], "-v") == 0) {
-            printf("punch off=%.3f dB on=%.3f dB delta=%+.3f dB | loud off=%.3f dB on=%.3f dB delta=%+.3f dB\n",
-                   punch_db[0], punch_db[1], punch_db[1] - punch_db[0],
-                   loud_db[0], loud_db[1], loud_db[1] - loud_db[0]);
-        }
-        CHECK(punch_db[1] - punch_db[0] >= 0.8);
-        CHECK(loud_db[1] - loud_db[0] >= -2.0);
+        if (argc > 1 && strcmp(argv[1], "-v") == 0)
+            for (int k = 0; k < 5; ++k)
+                printf("%-16s dry=%8.3f punch=%8.3f (%+.3f) music=%8.3f (%+.3f) dB\n", what[k],
+                       v[0][k], v[1][k], v[1][k] - v[0][k], v[2][k], v[2][k] - v[0][k]);
+        /* Default Centre Punch: a harder kick that costs no level, body or side. */
+        CHECK(v[1][0] - v[0][0] >= 1.0);
+        CHECK(v[1][1] - v[0][1] >= -0.2);
+        CHECK(v[1][2] - v[0][2] >= -0.3);
+        CHECK(fabs(v[1][3] - v[0][3]) <= 0.05);
+        /* Music: no quieter, no narrower, and the kick still lands harder. */
+        CHECK(v[2][1] - v[0][1] >= -0.1);
+        CHECK(v[2][4] - v[0][4] >= 0.0);
+        CHECK(v[2][0] - v[0][0] >= 1.0);
     }
 
     /* Pass -v to print how much each control moves the sound. */

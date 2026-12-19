@@ -25,7 +25,7 @@ AudioHawk comes with nine profiles, each designed around a different listening e
 
 | Profile | Designed for |
 |---|---|
-| Music | Rich bass and clearer highs |
+| Music | Your speakers' own sound with more punch and width |
 | Movie/Video | Clear dialogue and controlled bass |
 | Game | Greater emphasis on important in-game sounds |
 | Work | Comfortable, speech-focused audio |

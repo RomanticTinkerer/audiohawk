@@ -385,8 +385,8 @@ static const AhAdvMeta k_meta[AH_ADV_SLOTS] = {
         "view-curve", {
         { "thump", "Thump", "%", 0, 100, 5, 80 },
         { "snap", "Snap", "%", 0, 100, 5, 50 },
-        { "sustain", "Sustain", "%", -100, 100, 5, -30 },
-        { "contrast", "Contrast", "dB", 0, 9, 0.5f, 5 } } },
+        { "sustain", "Sustain", "%", -100, 100, 5, 0 },
+        { "contrast", "Contrast", "dB", 0, 9, 0.5f, 0 } } },
     [AH_ADV_CENTRE_ANCHOR] = { "centre_anchor", "Centre Anchor",
         "Keeps reverb, crossfeed and other Space effects out of the centre so it stays dry and solid",
         "bands", {

@@ -15,14 +15,8 @@ static const float k_q = 0.667f;
 
 static const AhAdvSet k_adv_music[] = {
     ON(AH_ADV_DC),
-    ON(AH_ADV_LIMITER),
-    ON(AH_ADV_COMPRESSOR), { AH_ADV_COMPRESSOR, 0, -20.f }, { AH_ADV_COMPRESSOR, 1, 2.0f }, { AH_ADV_COMPRESSOR, 5, 2.0f },
     ON(AH_ADV_STEREO_IMAGE), { AH_ADV_STEREO_IMAGE, 0, 115.f },
-    ON(AH_ADV_EXCITER), { AH_ADV_EXCITER, 0, 4000.f }, { AH_ADV_EXCITER, 1, 6.0f }, { AH_ADV_EXCITER, 2, 15.f },
-    ON(AH_ADV_CENTRE_FOCUS), { AH_ADV_CENTRE_FOCUS, 0, 1.5f }, { AH_ADV_CENTRE_FOCUS, 3, 1.5f },
-    ON(AH_ADV_CENTRE_PUNCH), { AH_ADV_CENTRE_PUNCH, 0, 80.f }, { AH_ADV_CENTRE_PUNCH, 1, 50.f }, { AH_ADV_CENTRE_PUNCH, 2, -30.f }, { AH_ADV_CENTRE_PUNCH, 3, 5.0f },
-    ON(AH_ADV_CENTRE_LOCK), { AH_ADV_CENTRE_LOCK, 0, 3.0f },
-    ON(AH_ADV_CENTRE_DENSITY), { AH_ADV_CENTRE_DENSITY, 3, 20.0f },
+    ON(AH_ADV_CENTRE_PUNCH), { AH_ADV_CENTRE_PUNCH, 0, 80.f }, { AH_ADV_CENTRE_PUNCH, 1, 50.f }, { AH_ADV_CENTRE_PUNCH, 2, 0.f }, { AH_ADV_CENTRE_PUNCH, 3, 0.f },
     END
 };
 
@@ -78,7 +72,7 @@ static const AhAdvSet k_adv_mood[] = {
     ON(AH_ADV_ROOM), { AH_ADV_ROOM, 0, 110.f }, { AH_ADV_ROOM, 1, 0.7f }, { AH_ADV_ROOM, 2, 5000.f }, { AH_ADV_ROOM, 3, 15.f },
     /* Wide and roomy around a dry, solid centre. */
     ON(AH_ADV_CENTRE_ANCHOR), { AH_ADV_CENTRE_ANCHOR, 0, 70.f },
-    ON(AH_ADV_CENTRE_PUNCH), { AH_ADV_CENTRE_PUNCH, 0, 40.f }, { AH_ADV_CENTRE_PUNCH, 1, 25.f }, { AH_ADV_CENTRE_PUNCH, 2, -15.f }, { AH_ADV_CENTRE_PUNCH, 3, 2.5f },
+    ON(AH_ADV_CENTRE_PUNCH), { AH_ADV_CENTRE_PUNCH, 0, 40.f }, { AH_ADV_CENTRE_PUNCH, 1, 25.f }, { AH_ADV_CENTRE_PUNCH, 2, 0.f }, { AH_ADV_CENTRE_PUNCH, 3, 0.f },
     ON(AH_ADV_CENTRE_DENSITY), { AH_ADV_CENTRE_DENSITY, 2, 6.0f }, { AH_ADV_CENTRE_DENSITY, 3, 25.0f },
     END
 };
@@ -120,15 +114,15 @@ static const AhProfileDef g_profiles[AH_PROFILE_COUNT] = {
     {
         .id = AH_PROFILE_MUSIC,
         .name = "Music",
-        .blurb = "Mild V-shape: fuller bass and clearer air for listening.",
+        .blurb = "Keeps your speakers' own sound and adds punch and width.",
         .bands = {
-            {32, 1.1f, 3.0f}, {64, 1.1f, 2.5f}, {125, 1.1f, 1.0f},
-            {250, 1.1f, 0.0f}, {500, 1.1f, -0.5f}, {1000, 1.1f, 0.0f},
-            {2000, 1.1f, 1.0f}, {4000, 1.1f, 2.0f}, {8000, 1.1f, 2.5f},
-            {16000, 1.1f, 2.5f}
+            {32, 1.1f, 0.0f}, {64, 1.1f, 0.0f}, {125, 1.1f, 0.0f},
+            {250, 1.1f, 0.0f}, {500, 1.1f, 0.0f}, {1000, 1.1f, 0.0f},
+            {2000, 1.1f, 0.0f}, {4000, 1.1f, 0.0f}, {8000, 1.1f, 0.0f},
+            {16000, 1.1f, 0.0f}
         },
         .fx = {
-            .bass_enhancer = true,
+            .bass_enhancer = false,
             .bass_curve = AH_BASS_CURVE_BALANCED,
             .bass_level = 40,
             .mid_enhancer = false,
