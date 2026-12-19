@@ -12,7 +12,7 @@ AudioHawk is a PipeWire-based audio equalizer and listening-profile manager, bui
 - **Per-App Profiles:** Automatically apply different audio settings to individual applications.
 - **Device Memory:** Remember your application audio preferences for different output devices.
 - **System Pitch:** Adjust the pitch of routed system audio by up to 15 semitones in either direction.
-- **Smart Boost:** Volume Boost uses your speakers' spare volume first and only boosts digitally past that, so loud playback keeps its punch.
+- **Smart Boost:** Volume Boost uses your speakers' spare volume first and only boosts digitally past that, so loud playback keeps its punch. The same spare volume also wins back the level the EQ drops to make room for its boosts, up to 2x in total.
 - **Virtual Surround:** Add a wider, more spatial sound to ordinary stereo audio.
 - **Centre Effects:** Seven effects that work only on the centre of the mix, where vocals, kick and bass live. Bring it forward, make kick and snare hit harder or thicken the vocals, lift only what both ears share, let the voice duck the sides, re-centre a lopsided master, and keep reverb from smearing it.
 - **Automatic Recovery:** AudioHawk reconnects and restores your audio setup after your computer wakes from sleep.

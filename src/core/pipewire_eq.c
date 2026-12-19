@@ -59,7 +59,7 @@ typedef struct {
     float harm;
     AhSpatialParams spatial;
     float pre_gain;    /* auto preamp: cancels the peak boost of the whole chain */
-    float volume_gain; /* 1.0..2.0 from volume_boost %, caught by the limiter */
+    float volume_gain; /* 1.0..2.0: Volume Boost the speakers can't give, caught by the limiter */
     float k_det, k_dn, k_up, k_s;
     int pitch;
 } AhDspBank;
@@ -1075,6 +1075,16 @@ static int set_hw_volumes(AhPipewireEq *eq, const float *vols, uint32_t n_vols)
     return pw_device_set_param((struct pw_device *)eq->hw_proxy, SPA_PARAM_Route, 0, pod);
 }
 
+/* Smart Boost target: Volume Boost plus the preamp cut given back, capped at 2x.
+ * ponytail: the cap is shared, so once the preamp cuts 6 dB or more the Volume
+ * Boost slider has nothing left to add. Move its share into volume_gain if that
+ * ever matters. */
+static float hw_boost_want(const AhPipewireEq *eq)
+{
+    const float b = fx_boost_ratio(&eq->fx) / eq->banks[atomic_load(&eq->dsp_idx)].pre_gain;
+    return b < 1.f ? 1.f : (b > 2.f ? 2.f : b);
+}
+
 static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync)
 {
     want_b = want_b < 1.f ? 1.f : (want_b > 2.f ? 2.f : want_b);
@@ -1197,7 +1207,7 @@ static void on_hw_param(void *data, int seq, uint32_t id, uint32_t index,
         atomic_store(&eq->hw_part, 1.f);
         eq->hw_boost_target = 1.f;
         hw_boost_file_save(1.f);
-        if (!(eq->enabled && eq->fx.volume_boost > 100))
+        if (!(eq->enabled && hw_boost_want(eq) > 1.0001f))
             rebuild_dsp(eq);
     } else if (eq->hw_undo_pending > 1.0001f) {
         atomic_store(&eq->hw_part, eq->hw_undo_pending);
@@ -1206,8 +1216,8 @@ static void on_hw_param(void *data, int seq, uint32_t id, uint32_t index,
         rebuild_dsp(eq);
     }
 
-    if (eq->enabled && eq->fx.volume_boost > 100)
-        sync_hw_boost_locked(eq, fx_boost_ratio(&eq->fx), false);
+    if (eq->enabled && hw_boost_want(eq) > 1.0001f)
+        sync_hw_boost_locked(eq, hw_boost_want(eq), false);
     else if (atomic_load(&eq->hw_part) > 1.0001f)
         sync_hw_boost_locked(eq, 1.f, false);
 }
@@ -1641,7 +1651,7 @@ static int arm_graph(AhPipewireEq *eq)
     if (connect_graph(eq) != 0)
         return -1;
 
-    sync_hw_boost_locked(eq, fx_boost_ratio(&eq->fx), true);
+    sync_hw_boost_locked(eq, hw_boost_want(eq), true);
 
     /*
      * EasyEffects pattern: never steal default.audio.sink.
@@ -2011,6 +2021,11 @@ void ah_pw_eq_set_eq_active(AhPipewireEq *eq, bool active)
         return;
     eq->eq_active = active;
     rebuild_dsp(eq);
+    if (eq->loop && eq->core && !atomic_load(&eq->disconnected)) {
+        pw_thread_loop_lock(eq->loop);
+        sync_hw_boost_locked(eq, eq->enabled ? hw_boost_want(eq) : 1.f, true);
+        pw_thread_loop_unlock(eq->loop);
+    }
 }
 
 int ah_pw_eq_apply_bands(AhPipewireEq *eq, const AhEqBand *bands, int n_bands)
@@ -2025,6 +2040,11 @@ int ah_pw_eq_apply_bands(AhPipewireEq *eq, const AhEqBand *bands, int n_bands)
     memcpy(eq->bands, bands, sizeof(AhEqBand) * (size_t)n_bands);
 
     rebuild_dsp(eq);
+    if (eq->loop && eq->core && !atomic_load(&eq->disconnected)) {
+        pw_thread_loop_lock(eq->loop);
+        sync_hw_boost_locked(eq, eq->enabled ? hw_boost_want(eq) : 1.f, true);
+        pw_thread_loop_unlock(eq->loop);
+    }
     return 0;
 }
 
@@ -2036,13 +2056,14 @@ int ah_pw_eq_apply_effects(AhPipewireEq *eq, const AhEffectsState *fx)
         pw_thread_loop_lock(eq->loop);
         eq->fx = *fx;
         ah_effects_clamp(&eq->fx);
-        sync_hw_boost_locked(eq, eq->enabled ? fx_boost_ratio(&eq->fx) : 1.f, true);
+        rebuild_dsp(eq); /* first, so the target reads the new preamp */
+        sync_hw_boost_locked(eq, eq->enabled ? hw_boost_want(eq) : 1.f, true);
         pw_thread_loop_unlock(eq->loop);
     } else {
         eq->fx = *fx;
         ah_effects_clamp(&eq->fx);
+        rebuild_dsp(eq);
     }
-    rebuild_dsp(eq);
     return 0;
 }
 
