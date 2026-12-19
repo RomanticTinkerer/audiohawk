@@ -71,6 +71,18 @@ void ah_limiter_init(AhLimiter *m, uint32_t rate, float ceil_db, float look_ms,
                      float release_ms, bool true_peak);
 void ah_limiter_tick(AhLimiter *m, float *left, float *right);
 
+/*
+ * Smart Boost's digital share: the Volume Boost the speakers aren't giving yet.
+ * The part of hw_part that only gives back the preamp cut doesn't count, so 200%
+ * is always twice 100%. Below 1 only while the speakers still hold more than the
+ * new settings need, which keeps the level from jumping before they come down.
+ */
+static inline float ah_boost_digital(float boost, float hw_part, float pre_gain)
+{
+    const float hw = hw_part * pre_gain;
+    return boost / (hw > 1.f ? hw : 1.f);
+}
+
 /* Flush denormals on the calling thread (IIR tails in silence). */
 void ah_dsp_no_denormals(void);
 

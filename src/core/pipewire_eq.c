@@ -59,7 +59,7 @@ typedef struct {
     float harm;
     AhSpatialParams spatial;
     float pre_gain;    /* auto preamp: cancels the peak boost of the whole chain */
-    float volume_gain; /* 1.0..2.0: Volume Boost the speakers can't give, caught by the limiter */
+    float volume_gain; /* Volume Boost the speakers can't give, caught by the limiter */
     float k_det, k_dn, k_up, k_s;
     int pitch;
 } AhDspBank;
@@ -361,11 +361,7 @@ static void rebuild_dsp_locked(AhPipewireEq *eq, uint32_t rate)
     b->pre_gain = (float)pow(10.0, -peak / 20.0);
 
     b->lev_on = fx.volume_leveler;
-    const float boost = fx_boost_ratio(&fx);
-    const float hw = atomic_load(&eq->hw_part);
-    b->volume_gain = boost / (hw > 1.f ? hw : 1.f);
-    if (b->volume_gain < 1.f)
-        b->volume_gain = 1.f;
+    b->volume_gain = ah_boost_digital(fx_boost_ratio(&fx), atomic_load(&eq->hw_part), b->pre_gain);
     b->k_det = tc(0.4, rate);
     b->k_dn = tc(1.0, rate);
     b->k_up = tc(3.0, rate);
@@ -1076,9 +1072,8 @@ static int set_hw_volumes(AhPipewireEq *eq, const float *vols, uint32_t n_vols)
 }
 
 /* Smart Boost target: Volume Boost plus the preamp cut given back, capped at 2x.
- * ponytail: the cap is shared, so once the preamp cuts 6 dB or more the Volume
- * Boost slider has nothing left to add. Move its share into volume_gain if that
- * ever matters. */
+ * Whatever the speakers can't give, the cap or their spare volume, goes into
+ * volume_gain (ah_boost_digital), so 200% stays twice 100%. */
 static float hw_boost_want(const AhPipewireEq *eq)
 {
     const float b = fx_boost_ratio(&eq->fx) / eq->banks[atomic_load(&eq->dsp_idx)].pre_gain;

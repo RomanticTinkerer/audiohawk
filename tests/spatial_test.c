@@ -49,6 +49,18 @@ static double response(unsigned rate, float hz, int bass, int treble, int amount
     return sqrt(output / input);
 }
 
+/* Smart Boost's speaker part: hw_boost_want() within the speakers' spare volume. */
+static float boost_hw(float boost, float pre, float room)
+{
+    return fmaxf(1.f, fminf(fminf(boost / pre, 2.f), room));
+}
+
+/* Level where the EQ adds nothing, relative to AudioHawk off. */
+static float boost_level(float boost, float hw, float pre)
+{
+    return pre * ah_boost_digital(boost, hw, pre) * hw;
+}
+
 int main(void)
 {
     AhEffectsState fx, loaded;
@@ -185,6 +197,30 @@ int main(void)
         double punch_db = 10.0 * log10((kick_sq / nk) / (all_sq / na));
         printf("limiter punch (2x boost): %.3f dB\n", punch_db);
         CHECK(punch_db >= 6.0);
+    }
+
+    /* Smart Boost split, for any preamp cut and spare speaker volume: 200% is twice
+     * 100%, 100% adds no digital boost, and going from one setting to another (DSP
+     * first, then speakers in the safe order) never lands above where it ends. */
+    {
+        static const float boosts[] = {1.f, 1.5f, 2.f}, pres[] = {1.f, 0.84f, 0.5f, 0.25f};
+        static const float rooms[] = {1.f, 1.3f, 4.f};
+        for (int r = 0; r < 3; ++r) {
+            for (int i = 0; i < 12; ++i) {
+                for (int j = 0; j < 12; ++j) {
+                    const float b0 = boosts[i % 3], p0 = pres[i / 3];
+                    const float b1 = boosts[j % 3], p1 = pres[j / 3];
+                    const float h0 = boost_hw(b0, p0, rooms[r]), h1 = boost_hw(b1, p1, rooms[r]);
+                    const float end = boost_level(b1, h1, p1);
+                    const float at100 = boost_level(1.f, boost_hw(1.f, p1, rooms[r]), p1);
+                    CHECK(fabsf(end - b1 * at100) < 1e-5f);
+                    CHECK(ah_boost_digital(b1, h1, p1) > 1.f - 1e-6f);
+                    CHECK(b1 > 1.f || ah_boost_digital(b1, h1, p1) < 1.f + 1e-6f);
+                    CHECK(boost_level(b1, h0, p1) < end * 1.00001f);
+                    CHECK(p1 * ah_boost_digital(b1, fmaxf(h0, h1), p1) * fminf(h0, h1) < end * 1.00001f);
+                }
+            }
+        }
     }
 
     /* Graphic EQ lands on the drawn curve despite band overlap. */
