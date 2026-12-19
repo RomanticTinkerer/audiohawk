@@ -182,8 +182,10 @@ int ah_core_set_profile(AhCore *core, AhProfileId profile)
     if (!core)
         return -1;
     const AhProfileDef *def = ah_profile_by_id(profile);
+    const int boost = core->effects.volume_boost;
     core->settings.profile = profile;
     core->effects = def->fx;
+    core->effects.volume_boost = boost; /* profiles set the sound, not the loudness */
     ah_effects_clamp(&core->effects);
     ah_advanced_apply_set(&core->advanced, def->adv);
     ah_advanced_clamp(&core->advanced);
