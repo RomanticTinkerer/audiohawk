@@ -89,8 +89,20 @@ typedef struct {
 typedef struct {
     uint32_t id;
     uint64_t serial;
-    bool route; /* false = blocklisted / pinned elsewhere */
+    bool route;     /* false = blocklisted / pinned elsewhere */
+    bool inspected; /* false while waiting for initial pw_node_info */
+    bool wait_sink; /* pin seen before we knew the hardware sink name */
+    char target[256];
 } AhStream;
+
+/* Registry globals omit target.object / stream.capture.sink. Bind the node
+ * so the first pw_node_info carries the real props. Holes, never compacted:
+ * spa_hook addresses must stay put while the listener is live. */
+typedef struct {
+    uint32_t id;
+    struct pw_proxy *proxy;
+    struct spa_hook hook;
+} AhStreamInspect;
 
 typedef struct {
     uint32_t id;
@@ -147,6 +159,7 @@ struct AhPipewireEq {
     int n_nodes;
     AhStream streams[AH_MAX_STREAMS];
     int n_streams;
+    AhStreamInspect inspect[AH_MAX_STREAMS];
     AhGraphLink graph_links[AH_MAX_GRAPH_LINKS];
     int n_graph_links;
 
@@ -447,6 +460,12 @@ static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync);
 static float hw_boost_want(const AhPipewireEq *eq);
 static void destroy_hw_proxy(AhPipewireEq *eq);
 static void hw_boost_file_save(float hw_part);
+static void dlog(const char *fmt, ...);
+static void refresh_waiting_stream_routes(AhPipewireEq *eq);
+static void destroy_stream_inspect(AhPipewireEq *eq, uint32_t id);
+static void set_stream_target(AhPipewireEq *eq, uint32_t stream_id,
+                              uint64_t target_serial, uint32_t target_id);
+static void clear_stream_target(AhPipewireEq *eq, uint32_t stream_id);
 
 static void remove_node(AhPipewireEq *eq, uint32_t id)
 {
@@ -460,6 +479,7 @@ static void remove_node(AhPipewireEq *eq, uint32_t id)
     }
     for (int i = 0; i < eq->n_streams; ++i) {
         if (eq->streams[i].id == id) {
+            destroy_stream_inspect(eq, id);
             eq->streams[i] = eq->streams[eq->n_streams - 1];
             eq->n_streams--;
             break;
@@ -482,93 +502,227 @@ static void remove_node(AhPipewireEq *eq, uint32_t id)
     }
 }
 
-/* EasyEffects-style exclusions: meters, notifications, speech, foreign targets. */
-static bool stream_should_route(AhPipewireEq *eq, const struct spa_dict *props)
+static bool stream_name_blocked(const struct spa_dict *props)
 {
-    const char *role = spa_dict_lookup(props, PW_KEY_MEDIA_ROLE);
-    const char *app_id = spa_dict_lookup(props, PW_KEY_APP_ID);
     const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
     const char *app_name = spa_dict_lookup(props, PW_KEY_APP_NAME);
-    const char *capture = spa_dict_lookup(props, PW_KEY_STREAM_CAPTURE_SINK);
-    const char *target = spa_dict_lookup(props, PW_KEY_TARGET_OBJECT);
-
-    if (capture && strcmp(capture, "true") == 0)
-        return false;
-
-    if (role && (strcmp(role, "event") == 0 || strcmp(role, "Notification") == 0))
-        return false;
-
-    if (app_id &&
-        (strcmp(app_id, "org.PulseAudio.pavucontrol") == 0 ||
-         strcmp(app_id, "org.kde.plasma-pa") == 0))
-        return false;
-
     static const char *const blocked_names[] = {
-        "speech-dispatcher",
-        "speech-dispatcher-dummy",
-        "speech-dispatcher-espeak-ng",
         "pwvucontrol-peak-detect",
-        "libcanberra",
-        "org.gnome.VolumeControl",
-        "GNOME Shell",
-        "Mutter",
-        "gsd-media-keys",
-        "AudioHawk",
+        "audiohawk", /* our nodes are audiohawk.eq*, our client audiohawk-gtk */
         NULL,
     };
     for (int i = 0; blocked_names[i]; ++i) {
         if (name && strstr(name, blocked_names[i]))
-            return false;
+            return true;
         if (app_name && strstr(app_name, blocked_names[i]))
-            return false;
+            return true;
     }
-
-    /* Respect streams the user/app pinned to another device. */
-    if (target && target[0]) {
-        bool ok = false;
-        if (strcmp(target, AH_NODE_NAME) == 0)
-            ok = true;
-        if (eq->hardware_sink[0] && strcmp(target, eq->hardware_sink) == 0)
-            ok = true;
-        if (eq->default_sink[0] && strcmp(target, eq->default_sink) == 0)
-            ok = true;
-
-        char *end = NULL;
-        unsigned long long serial = strtoull(target, &end, 10);
-        if (end && end != target && *end == '\0') {
-            if (eq->sink_serial && serial == eq->sink_serial)
-                ok = true;
-            AhNode *hw = eq->hardware_sink[0] ? find_node_name(eq, eq->hardware_sink) : NULL;
-            if (hw && serial == hw->serial)
-                ok = true;
-        }
-
-        if (!ok)
-            return false;
-    }
-
-    return true;
+    return false;
 }
 
-static void track_output_stream(AhPipewireEq *eq, uint32_t id, uint64_t serial,
-                                const struct spa_dict *props)
+static const char *stream_pin_target(const struct spa_dict *props)
 {
-    bool route = stream_should_route(eq, props);
-    bool found = false;
+    const char *target = spa_dict_lookup(props, PW_KEY_TARGET_OBJECT);
+    if (target && target[0] && strcmp(target, "-1") != 0)
+        return target;
+    /* Deprecated alias; still set by some clients. */
+    target = spa_dict_lookup(props, "node.target");
+    if (target && target[0] && strcmp(target, "-1") != 0)
+        return target;
+    return NULL;
+}
+
+static bool sinks_known(const AhPipewireEq *eq)
+{
+    return eq->hardware_sink[0] || eq->default_sink[0];
+}
+
+static bool pin_allows_route(AhPipewireEq *eq, const char *target)
+{
+    if (!target || !target[0])
+        return true;
+    if (strcmp(target, AH_NODE_NAME) == 0)
+        return true;
+    if (eq->hardware_sink[0] && strcmp(target, eq->hardware_sink) == 0)
+        return true;
+    if (eq->default_sink[0] && strcmp(target, eq->default_sink) == 0)
+        return true;
+
+    char *end = NULL;
+    unsigned long long serial = strtoull(target, &end, 10);
+    if (end && end != target && *end == '\0') {
+        if (eq->sink_serial && serial == eq->sink_serial)
+            return true;
+        AhNode *hw = eq->hardware_sink[0] ? find_node_name(eq, eq->hardware_sink) : NULL;
+        if (hw && serial == hw->serial)
+            return true;
+    }
+    return false;
+}
+
+/* Everything plays through us except our own nodes (feedback loop), meters, sink
+ * monitors and streams pinned to another device. That includes notifications and
+ * speech: Smart Boost raises the speakers, so whatever skips us plays up to 2x louder. */
+static bool stream_should_route(AhPipewireEq *eq, const struct spa_dict *props)
+{
+    const char *capture = spa_dict_lookup(props, PW_KEY_STREAM_CAPTURE_SINK);
+
+    if (capture && strcmp(capture, "true") == 0)
+        return false;
+    if (stream_name_blocked(props))
+        return false;
+    return pin_allows_route(eq, stream_pin_target(props));
+}
+
+static AhStream *find_stream_id(AhPipewireEq *eq, uint32_t id)
+{
     for (int i = 0; i < eq->n_streams; ++i) {
-        if (eq->streams[i].id == id) {
-            eq->streams[i].serial = serial;
-            eq->streams[i].route = route;
-            found = true;
+        if (eq->streams[i].id == id)
+            return &eq->streams[i];
+    }
+    return NULL;
+}
+
+static void track_output_stream(AhPipewireEq *eq, uint32_t id, uint64_t serial)
+{
+    AhStream *s = find_stream_id(eq, id);
+    if (s) {
+        s->serial = serial;
+        return;
+    }
+    if (eq->n_streams >= AH_MAX_STREAMS)
+        return;
+    s = &eq->streams[eq->n_streams++];
+    memset(s, 0, sizeof(*s));
+    s->id = id;
+    s->serial = serial;
+}
+
+static void apply_stream_route(AhPipewireEq *eq, AhStream *s, bool was_routed)
+{
+    if (!eq->enabled || !eq->sink_id || !eq->sink_serial)
+        return;
+    if (s->route && !was_routed)
+        set_stream_target(eq, s->id, eq->sink_serial, eq->sink_id);
+    else if (!s->route && was_routed)
+        clear_stream_target(eq, s->id);
+}
+
+static void decide_stream_route(AhPipewireEq *eq, AhStream *s, const struct spa_dict *props)
+{
+    const char *target = stream_pin_target(props);
+    const bool was_routed = s->route;
+    snprintf(s->target, sizeof(s->target), "%s", target ? target : "");
+    s->inspected = true;
+    s->wait_sink = false;
+    if (target && !sinks_known(eq) && !stream_name_blocked(props)) {
+        const char *capture = spa_dict_lookup(props, PW_KEY_STREAM_CAPTURE_SINK);
+        if (!(capture && strcmp(capture, "true") == 0) &&
+            strcmp(target, AH_NODE_NAME) != 0) {
+            s->route = false;
+            s->wait_sink = true;
+            dlog("stream %u route=wait target=%s\n", s->id, target);
+            return;
+        }
+    }
+    s->route = stream_should_route(eq, props);
+    dlog("stream %u route=%s target=%s capture=%s\n", s->id,
+         s->route ? "true" : "false", s->target[0] ? s->target : "-",
+         spa_dict_lookup(props, PW_KEY_STREAM_CAPTURE_SINK)
+             ? spa_dict_lookup(props, PW_KEY_STREAM_CAPTURE_SINK)
+             : "-");
+    apply_stream_route(eq, s, was_routed);
+    /* A stream we waited to inspect turned out pinned elsewhere; unblock Smart Boost. */
+    if (!s->route && eq->enabled && atomic_load(&eq->hw_pending) > 0.f)
+        sync_hw_boost_locked(eq, hw_boost_want(eq), false);
+}
+
+static void refresh_waiting_stream_routes(AhPipewireEq *eq)
+{
+    if (!sinks_known(eq))
+        return;
+    bool unblocked = false;
+    for (int i = 0; i < eq->n_streams; ++i) {
+        AhStream *s = &eq->streams[i];
+        if (!s->wait_sink)
+            continue;
+        s->wait_sink = false;
+        s->route = pin_allows_route(eq, s->target);
+        dlog("stream %u route=%s target=%s (sinks known)\n", s->id,
+             s->route ? "true" : "false", s->target[0] ? s->target : "-");
+        apply_stream_route(eq, s, false);
+        if (!s->route)
+            unblocked = true;
+    }
+    if (unblocked && eq->enabled && atomic_load(&eq->hw_pending) > 0.f)
+        sync_hw_boost_locked(eq, hw_boost_want(eq), false);
+}
+
+static void destroy_stream_inspect(AhPipewireEq *eq, uint32_t id)
+{
+    for (int i = 0; i < AH_MAX_STREAMS; ++i) {
+        AhStreamInspect *in = &eq->inspect[i];
+        if (!in->proxy || in->id != id)
+            continue;
+        spa_hook_remove(&in->hook);
+        memset(&in->hook, 0, sizeof(in->hook));
+        pw_proxy_destroy(in->proxy);
+        in->proxy = NULL;
+        in->id = 0;
+        return;
+    }
+}
+
+static void destroy_all_stream_inspects(AhPipewireEq *eq)
+{
+    for (int i = 0; i < AH_MAX_STREAMS; ++i) {
+        if (eq->inspect[i].proxy)
+            destroy_stream_inspect(eq, eq->inspect[i].id);
+    }
+}
+
+static void on_stream_node_info(void *data, const struct pw_node_info *info)
+{
+    AhPipewireEq *eq = data;
+    if (!info || !info->props)
+        return;
+    AhStream *s = find_stream_id(eq, info->id);
+    if (!s)
+        return;
+    if (s->inspected && !(info->change_mask & PW_NODE_CHANGE_MASK_PROPS))
+        return;
+    decide_stream_route(eq, s, info->props);
+}
+
+static const struct pw_node_events stream_node_events = {
+    PW_VERSION_NODE_EVENTS,
+    .info = on_stream_node_info,
+};
+
+static bool bind_stream_inspect(AhPipewireEq *eq, uint32_t id)
+{
+    if (!eq->registry)
+        return false;
+    for (int i = 0; i < AH_MAX_STREAMS; ++i) {
+        if (eq->inspect[i].proxy && eq->inspect[i].id == id)
+            return true;
+    }
+    AhStreamInspect *slot = NULL;
+    for (int i = 0; i < AH_MAX_STREAMS; ++i) {
+        if (!eq->inspect[i].proxy) {
+            slot = &eq->inspect[i];
             break;
         }
     }
-    if (!found && eq->n_streams < AH_MAX_STREAMS) {
-        eq->streams[eq->n_streams].id = id;
-        eq->streams[eq->n_streams].serial = serial;
-        eq->streams[eq->n_streams].route = route;
-        eq->n_streams++;
-    }
+    if (!slot)
+        return false;
+    slot->proxy = pw_registry_bind(eq->registry, id, PW_TYPE_INTERFACE_Node,
+                                   PW_VERSION_NODE, 0);
+    if (!slot->proxy)
+        return false;
+    slot->id = id;
+    pw_proxy_add_object_listener(slot->proxy, &slot->hook, &stream_node_events, eq);
+    return true;
 }
 
 static void add_or_update_node(AhPipewireEq *eq, uint32_t id, const struct spa_dict *props)
@@ -618,8 +772,23 @@ static void add_or_update_node(AhPipewireEq *eq, uint32_t id, const struct spa_d
         eq->sink_serial = n->serial;
     }
 
-    if (strcmp(mclass, "Stream/Output/Audio") == 0)
-        track_output_stream(eq, id, n->serial, props);
+    if (strcmp(mclass, "Stream/Output/Audio") == 0) {
+        track_output_stream(eq, id, n->serial);
+        /* Name is on the registry global; pin/capture are not. Bind for those. */
+        if (stream_name_blocked(props)) {
+            AhStream *s = find_stream_id(eq, id);
+            if (s) {
+                s->route = false;
+                s->inspected = true;
+                dlog("stream %u route=false target=- capture=- (name)\n", id);
+            }
+        } else if (!bind_stream_inspect(eq, id)) {
+            /* Bind failed: registry props still lack the pin, but playback should route. */
+            AhStream *s = find_stream_id(eq, id);
+            if (s)
+                decide_stream_route(eq, s, props);
+        }
+    }
 }
 
 static void add_port(AhPipewireEq *eq, uint32_t id, const struct spa_dict *props)
@@ -701,14 +870,15 @@ static bool remove_link(AhPipewireEq *eq, uint32_t id)
     return false;
 }
 
-/* A stream AudioHawk routes that still plays straight into the speakers. */
+/* A stream AudioHawk routes (or is still inspecting) that plays straight into the speakers. */
 static bool stream_on_speakers(const AhPipewireEq *eq)
 {
     for (int i = 0; i < eq->n_graph_links; ++i) {
         if (eq->graph_links[i].in_node != eq->hw_node_id)
             continue;
         for (int j = 0; j < eq->n_streams; ++j) {
-            if (eq->streams[j].route && eq->streams[j].id == eq->graph_links[i].out_node)
+            if ((eq->streams[j].route || !eq->streams[j].inspected || eq->streams[j].wait_sink) &&
+                eq->streams[j].id == eq->graph_links[i].out_node)
                 return true;
         }
     }
@@ -750,6 +920,7 @@ static int on_metadata_property(void *data, uint32_t id, const char *key,
                     name[end - p] = '\0';
                     if (strcmp(name, AH_NODE_NAME) != 0) {
                         snprintf(eq->default_sink, sizeof(eq->default_sink), "%s", name);
+                        refresh_waiting_stream_routes(eq);
                         /* User picked another output: follow it. Clearing the id makes the
                          * recovery thread re-arm onto the new device within ~2 s.
                          * ponytail: full re-arm drops audio briefly; relink only the filter
@@ -825,17 +996,6 @@ static void on_registry_global(void *data, uint32_t id, uint32_t permissions,
 
     if (strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
         add_or_update_node(eq, id, props);
-        if (eq->enabled && eq->sink_id && eq->sink_serial) {
-            const char *mclass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
-            if (mclass && strcmp(mclass, "Stream/Output/Audio") == 0) {
-                for (int i = 0; i < eq->n_streams; ++i) {
-                    if (eq->streams[i].id == id && eq->streams[i].route) {
-                        set_stream_target(eq, id, eq->sink_serial, eq->sink_id);
-                        break;
-                    }
-                }
-            }
-        }
     } else if (strcmp(type, PW_TYPE_INTERFACE_Port) == 0) {
         add_port(eq, id, props);
     } else if (strcmp(type, PW_TYPE_INTERFACE_Link) == 0) {
@@ -1764,6 +1924,7 @@ static void clear_registry_cache(AhPipewireEq *eq)
     memset(eq->ports, 0, sizeof(eq->ports));
     memset(eq->nodes, 0, sizeof(eq->nodes));
     memset(eq->streams, 0, sizeof(eq->streams));
+    memset(eq->inspect, 0, sizeof(eq->inspect));
     memset(eq->links, 0, sizeof(eq->links));
 }
 
@@ -1806,6 +1967,7 @@ static void disconnect_pw(AhPipewireEq *eq)
         eq->hw_boost_target = 1.f;
     }
     destroy_hw_proxy(eq);
+    destroy_all_stream_inspects(eq);
 
     if (eq->metadata) {
         spa_hook_remove(&eq->metadata_listener);
@@ -1891,6 +2053,14 @@ static int connect_pw(AhPipewireEq *eq)
             bind_hardware_sink_locked(eq, hw_id, true);
         }
     }
+    /* Flush initial pw_node_info callbacks for streams bound during registry sync. */
+    for (int i = 0; i < eq->n_streams; ++i) {
+        if (!eq->streams[i].inspected) {
+            core_sync(eq);
+            break;
+        }
+    }
+    refresh_waiting_stream_routes(eq);
 
     pw_thread_loop_unlock(eq->loop);
     return 0;
