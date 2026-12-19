@@ -35,6 +35,8 @@ typedef struct {
     gboolean quitting;
     gboolean told_background;
     gboolean start_background;
+    gboolean core_inited;
+    gboolean core_failed;
     unsigned profile_serial;
 } Shell;
 
@@ -441,9 +443,23 @@ static void apply_window_icon(GtkWindow *win)
     g_free(norm);
 }
 
+static void on_startup(GApplication *app, gpointer user_data)
+{
+    Shell *shell = user_data;
+    if (ah_core_init(shell->core) != 0) {
+        g_printerr("AudioHawk: failed to initialize core\n");
+        shell->core_failed = TRUE;
+        g_application_quit(app);
+        return;
+    }
+    shell->core_inited = TRUE;
+}
+
 static void on_activate(GtkApplication *app, gpointer user_data)
 {
     Shell *shell = user_data;
+    if (!shell->core_inited)
+        return;
 
     /* Options are parsed before activate; honor --background / --minimized. */
     if (start_background_flag)
@@ -522,12 +538,7 @@ static void on_activate(GtkApplication *app, gpointer user_data)
 
 int main(int argc, char **argv)
 {
-    AhCore core;
-    if (ah_core_init(&core) != 0) {
-        g_printerr("AudioHawk: failed to initialize core\n");
-        return 1;
-    }
-
+    AhCore core = {0};
     Shell shell = {0};
     shell.core = &core;
 
@@ -542,6 +553,9 @@ int main(int argc, char **argv)
     g_action_map_add_action_entries(G_ACTION_MAP(app), entries,
                                     G_N_ELEMENTS(entries), &shell);
 
+    /* Init the PipeWire core only on the primary instance, so --quit and
+     * second launches never arm a second graph or undo hw_boost. */
+    g_signal_connect(app, "startup", G_CALLBACK(on_startup), &shell);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), &shell);
 
     /* Parse --quit early so a second process can ask the primary to exit. */
@@ -558,7 +572,6 @@ int main(int argc, char **argv)
             g_clear_error(&err);
         }
         g_object_unref(app);
-        ah_core_shutdown(&core);
         return 0;
     }
 
@@ -568,6 +581,7 @@ int main(int argc, char **argv)
         shell.tray = NULL;
     }
     g_object_unref(app);
-    ah_core_shutdown(&core);
-    return status;
+    if (shell.core_inited)
+        ah_core_shutdown(&core);
+    return shell.core_failed ? 1 : status;
 }
