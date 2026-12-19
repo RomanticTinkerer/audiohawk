@@ -446,6 +446,10 @@ static void apply_window_icon(GtkWindow *win)
 static void on_startup(GApplication *app, gpointer user_data)
 {
     Shell *shell = user_data;
+    /* --quit only talks to a running AudioHawk. With none running, this process
+     * is the primary for a moment, and a core started here would be left behind. */
+    if (quit_flag)
+        return;
     if (ah_core_init(shell->core) != 0) {
         g_printerr("AudioHawk: failed to initialize core\n");
         shell->core_failed = TRUE;
