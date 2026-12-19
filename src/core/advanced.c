@@ -1432,7 +1432,7 @@ static void design_slot(AhAdvBank *b, int slot)
         design_lowpass(&f[0], p[2], 0.707f, rate);
         break;
     case AH_ADV_STEREO_IMAGE:
-        design_lowpass(&f[0], p[1], 0.707f, rate);
+        design_highpass(&f[0], p[1], 0.707f, rate);
         c[0] = p[0] * 0.01f;
         break;
     case AH_ADV_WIDEN:
@@ -1956,14 +1956,12 @@ static void run_slot(AhAdvancedEngine *e, const AhAdvBank *b, int slot, float *l
         EACH_CH x[ch] = bq_run(&f[0], &m->z[ch][0], roundf(m->env[1 + ch] * c[1]) / c[1]);
         break;
     case AH_ADV_STEREO_IMAGE: {
-        float lo[2];
-        EACH_CH {
-            lo[ch] = bq_run(&f[0], &m->z[ch][0], x[ch]);
-            x[ch] -= lo[ch];
-        }
-        ms_width(&x[0], &x[1], c[0]);
-        const float bass = 0.5f * (lo[0] + lo[1]);
-        EACH_CH x[ch] += bass;
+        /* Mid as is, side = width * highpass(side). Subtracting a lowpass
+         * instead bumps the side 2 dB just above mono_below. */
+        const float mid = 0.5f * (x[0] + x[1]);
+        const float side = c[0] * bq_run(&f[0], &m->z[0][0], 0.5f * (x[0] - x[1]));
+        x[0] = mid + side;
+        x[1] = mid - side;
         break;
     }
     case AH_ADV_WIDEN: {

@@ -270,6 +270,34 @@ int main(int argc, char **argv)
     ah_advanced_process_block(eng, l, r, (uint32_t)n, rate);
     CHECK(fabsf(l[200] - r[200]) > 0.2f);
 
+    /* Stereo Image at its defaults (120%, mono below 100 Hz) highpasses only the
+     * side. A 30 Hz side tone comes out more than 15 dB down, a 130 Hz one gains
+     * no more than the width, and a 30 Hz mid tone passes untouched. */
+    for (int k = 0; k < 3; ++k) {
+        const float hz = k == 1 ? 130.f : 30.f;
+        ah_advanced_reset(eng);
+        ah_advanced_defaults(&s);
+        s.on[AH_ADV_STEREO_IMAGE] = true;
+        tone(l, r, n, rate, hz, 0.3f);
+        if (k < 2) /* side only */
+            for (int i = 0; i < n; ++i)
+                r[i] = -r[i];
+        ah_advanced_apply(eng, &s, rate);
+        ah_advanced_process_block(eng, l, r, (uint32_t)n, rate);
+        float side = 0.f;
+        for (int i = n / 2; i < n; ++i)
+            side = fmaxf(side, 0.5f * fabsf(l[i] - r[i]));
+        if (k == 0)
+            CHECK(side < 0.3f * 0.178f);
+        else if (k == 1)
+            CHECK(side <= 0.3f * 1.2f);
+        else
+            for (int i = 0; i < n; ++i) {
+                const float in = 0.3f * sinf(6.28318530718f * hz * (float)i / (float)rate);
+                CHECK(l[i] == r[i] && fabsf(l[i] - in) < 1e-6f);
+            }
+    }
+
     /* Soft-knee compressor pulls a hot tone down. */
     ah_advanced_reset(eng);
     ah_advanced_defaults(&s);
