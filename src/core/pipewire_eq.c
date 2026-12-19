@@ -43,6 +43,7 @@
 #define AH_MAX_NODES 256
 #define AH_MAX_LINKS 16
 #define AH_MAX_STREAMS 128
+#define AH_MAX_GRAPH_LINKS 512
 
 /* Fixed slots after the EQ bands: bass HP, shelf, punch, cut, mid, treble. */
 #define AH_TONE_SLOTS 6
@@ -90,6 +91,12 @@ typedef struct {
     uint64_t serial;
     bool route; /* false = blocklisted / pinned elsewhere */
 } AhStream;
+
+typedef struct {
+    uint32_t id;
+    uint32_t out_node;
+    uint32_t in_node;
+} AhGraphLink;
 
 struct AhPipewireEq {
     bool enabled;      /* graph currently armed */
@@ -140,6 +147,8 @@ struct AhPipewireEq {
     int n_nodes;
     AhStream streams[AH_MAX_STREAMS];
     int n_streams;
+    AhGraphLink graph_links[AH_MAX_GRAPH_LINKS];
+    int n_graph_links;
 
     char default_sink[256];
     char hardware_sink[256];
@@ -155,6 +164,10 @@ struct AhPipewireEq {
     uint32_t hw_n_vols;
     bool hw_vol_valid;
     _Atomic float hw_part;
+    /* A raise waiting for streams to leave the speakers (0 = none). The digital
+     * share already counts it, so landing it can't overshoot. */
+    _Atomic float hw_pending;
+    double hw_wait_since;
     float hw_boost_target;
     float hw_undo_pending;
 
@@ -361,7 +374,9 @@ static void rebuild_dsp_locked(AhPipewireEq *eq, uint32_t rate)
     b->pre_gain = (float)pow(10.0, -peak / 20.0);
 
     b->lev_on = fx.volume_leveler;
-    b->volume_gain = ah_boost_digital(fx_boost_ratio(&fx), atomic_load(&eq->hw_part), b->pre_gain);
+    b->volume_gain = ah_boost_digital(fx_boost_ratio(&fx),
+                                      fmaxf(atomic_load(&eq->hw_part), atomic_load(&eq->hw_pending)),
+                                      b->pre_gain);
     b->k_det = tc(0.4, rate);
     b->k_dn = tc(1.0, rate);
     b->k_up = tc(3.0, rate);
@@ -429,6 +444,7 @@ static void remove_ports_for_node(AhPipewireEq *eq, uint32_t node_id)
 }
 
 static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync);
+static float hw_boost_want(const AhPipewireEq *eq);
 static void destroy_hw_proxy(AhPipewireEq *eq);
 static void hw_boost_file_save(float hw_part);
 
@@ -656,6 +672,49 @@ static void remove_port(AhPipewireEq *eq, uint32_t id)
     }
 }
 
+static void add_link(AhPipewireEq *eq, uint32_t id, const struct spa_dict *props)
+{
+    const char *out = spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE);
+    const char *in = spa_dict_lookup(props, PW_KEY_LINK_INPUT_NODE);
+    if (!out || !in)
+        return;
+    int i = 0;
+    while (i < eq->n_graph_links && eq->graph_links[i].id != id)
+        ++i;
+    if (i == AH_MAX_GRAPH_LINKS)
+        return;
+    if (i == eq->n_graph_links)
+        eq->n_graph_links++;
+    eq->graph_links[i] = (AhGraphLink){ id, (uint32_t)atoi(out), (uint32_t)atoi(in) };
+}
+
+/* True when the link went into the speakers. */
+static bool remove_link(AhPipewireEq *eq, uint32_t id)
+{
+    for (int i = 0; i < eq->n_graph_links; ++i) {
+        if (eq->graph_links[i].id == id) {
+            const bool hw = eq->hw_node_id && eq->graph_links[i].in_node == eq->hw_node_id;
+            eq->graph_links[i] = eq->graph_links[--eq->n_graph_links];
+            return hw;
+        }
+    }
+    return false;
+}
+
+/* A stream AudioHawk routes that still plays straight into the speakers. */
+static bool stream_on_speakers(const AhPipewireEq *eq)
+{
+    for (int i = 0; i < eq->n_graph_links; ++i) {
+        if (eq->graph_links[i].in_node != eq->hw_node_id)
+            continue;
+        for (int j = 0; j < eq->n_streams; ++j) {
+            if (eq->streams[j].route && eq->streams[j].id == eq->graph_links[i].out_node)
+                return true;
+        }
+    }
+    return false;
+}
+
 static int count_node_ports(AhPipewireEq *eq, uint32_t node_id, const char *dir)
 {
     int n = 0;
@@ -779,6 +838,8 @@ static void on_registry_global(void *data, uint32_t id, uint32_t permissions,
         }
     } else if (strcmp(type, PW_TYPE_INTERFACE_Port) == 0) {
         add_port(eq, id, props);
+    } else if (strcmp(type, PW_TYPE_INTERFACE_Link) == 0) {
+        add_link(eq, id, props);
     } else if (strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0) {
         const char *name = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
         if (name && strcmp(name, "default") == 0 && !eq->metadata) {
@@ -797,6 +858,9 @@ static void on_registry_global_remove(void *data, uint32_t id)
     AhPipewireEq *eq = data;
     remove_port(eq, id);
     remove_node(eq, id);
+    /* A stream left the speakers; the Smart Boost raise may be waiting on it. */
+    if (remove_link(eq, id) && eq->enabled && atomic_load(&eq->hw_pending) > 0.f)
+        sync_hw_boost_locked(eq, hw_boost_want(eq), false);
 }
 
 static const struct pw_registry_events registry_events = {
@@ -1080,6 +1144,20 @@ static float hw_boost_want(const AhPipewireEq *eq)
     return b < 1.f ? 1.f : (b > 2.f ? 2.f : b);
 }
 
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+/* The digital share goes back to matching the speakers. */
+static void drop_pending_raise(AhPipewireEq *eq)
+{
+    if (atomic_exchange(&eq->hw_pending, 0.f) > 0.f)
+        rebuild_dsp(eq);
+}
+
 static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync)
 {
     want_b = want_b < 1.f ? 1.f : (want_b > 2.f ? 2.f : want_b);
@@ -1087,6 +1165,7 @@ static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync)
     const float cur_part = atomic_load(&eq->hw_part);
     if (want_b <= 1.0001f && cur_part <= 1.0001f) {
         eq->hw_boost_target = 1.f;
+        drop_pending_raise(eq);
         return;
     }
     if (!eq->hw_proxy || !eq->hw_vol_valid || eq->hw_n_vols == 0 || eq->hw_route_idx < 0) {
@@ -1094,8 +1173,10 @@ static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync)
             eq->hw_boost_target = 1.f;
         return;
     }
-    if (fabsf(want_b - eq->hw_boost_target) < 1e-4f)
+    if (fabsf(want_b - eq->hw_boost_target) < 1e-4f) {
+        drop_pending_raise(eq);
         return;
+    }
 
     float base_vol[SPA_AUDIO_MAX_CHANNELS];
     float max_v = 0.f;
@@ -1130,16 +1211,19 @@ static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync)
     const bool raising = new_part > cur_part + 1e-5f;
     if (raising) {
         /* Lower digital boost first so raising hardware never causes a loud burst. */
-        atomic_store(&eq->hw_part, new_part);
-        rebuild_dsp(eq);
+        if (atomic_load(&eq->hw_pending) == 0.f)
+            eq->hw_wait_since = now_s();
+        if (atomic_exchange(&eq->hw_pending, new_part) != new_part)
+            rebuild_dsp(eq);
+        /* Streams still playing straight into the speakers would jump with them, so
+         * wait until they've moved onto AudioHawk, or 2 s for one that never does. */
+        if (stream_on_speakers(eq) && now_s() - eq->hw_wait_since < 2.0)
+            return;
     }
 
     if (changed) {
         if (set_hw_volumes(eq, new_vol, eq->hw_n_vols) < 0) {
-            if (raising) {
-                atomic_store(&eq->hw_part, cur_part);
-                rebuild_dsp(eq);
-            }
+            drop_pending_raise(eq);
             return;
         }
         for (uint32_t i = 0; i < eq->hw_n_vols; ++i)
@@ -1148,11 +1232,10 @@ static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync)
             core_sync(eq);
     }
 
-    if (!raising) {
-        /* Lower hardware volume first, then raise digital gain. */
-        atomic_store(&eq->hw_part, new_part);
-        rebuild_dsp(eq);
-    }
+    /* Lower hardware volume first, then raise digital gain. */
+    atomic_store(&eq->hw_part, new_part);
+    atomic_store(&eq->hw_pending, 0.f);
+    rebuild_dsp(eq);
 
     eq->hw_boost_target = want_b;
     hw_boost_file_save(new_part);
@@ -1200,6 +1283,7 @@ static void on_hw_param(void *data, int seq, uint32_t id, uint32_t index,
 
     if (route_changed) {
         atomic_store(&eq->hw_part, 1.f);
+        atomic_store(&eq->hw_pending, 0.f);
         eq->hw_boost_target = 1.f;
         hw_boost_file_save(1.f);
         if (!(eq->enabled && hw_boost_want(eq) > 1.0001f))
@@ -1237,6 +1321,7 @@ static void destroy_hw_proxy(AhPipewireEq *eq)
     eq->hw_n_vols = 0;
     eq->hw_vol_valid = false;
     memset(eq->hw_vol, 0, sizeof(eq->hw_vol));
+    atomic_store(&eq->hw_pending, 0.f);
 }
 
 static void bind_hardware_sink_locked(AhPipewireEq *eq, uint32_t id, bool can_sync)
@@ -1665,6 +1750,7 @@ static void clear_registry_cache(AhPipewireEq *eq)
     eq->n_ports = 0;
     eq->n_nodes = 0;
     eq->n_streams = 0;
+    eq->n_graph_links = 0;
     eq->n_links = 0;
     eq->have_metadata = false;
     eq->metadata = NULL;
@@ -1911,6 +1997,9 @@ static void *recover_main(void *arg)
         if (!need && eq->loop && eq->core && eq->want_enabled) {
             pw_thread_loop_lock(eq->loop);
             need = graph_needs_rearm(eq);
+            /* A stream never left the speakers: the 2 s wait runs out here. */
+            if (!need && eq->enabled && atomic_load(&eq->hw_pending) > 0.f)
+                sync_hw_boost_locked(eq, hw_boost_want(eq), true);
             pw_thread_loop_unlock(eq->loop);
         }
 
@@ -1960,6 +2049,7 @@ AhPipewireEq *ah_pw_eq_create(void)
     atomic_init(&eq->sink_gain_l, 1.f);
     atomic_init(&eq->sink_gain_r, 1.f);
     atomic_init(&eq->hw_part, 1.f);
+    atomic_init(&eq->hw_pending, 0.f);
     eq->hw_card_dev = -1;
     eq->hw_route_idx = -1;
     eq->hw_boost_target = 1.f;
