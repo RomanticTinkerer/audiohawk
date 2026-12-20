@@ -63,7 +63,7 @@ typedef struct {
  * on together can never step the same state. */
 typedef struct {
     AhBqZ z[2][AH_ADV_NF];
-    float env[12];
+    float env[26];
     float adaa[4];
 } AhSlotMem;
 
@@ -1233,11 +1233,9 @@ static void design_drive(float *c, float drive_db)
 
 static void design_transient(float *c, uint32_t rate)
 {
-    c[0] = decay_ms(150.f, rate); /* onset detector release */
-    c[1] = tau_coeff(30.f, rate); /* its slow copy */
-    c[2] = decay_ms(60.f, rate);  /* short tail */
-    c[3] = decay_ms(500.f, rate); /* long tail */
-    c[4] = tau_coeff(2.f, rate);  /* gain smoothing */
+    c[0] = fmaxf(1.f, roundf((float)(rate > 0 ? rate : 48000) * 0.0005f)); /* 0.5 ms block */
+    c[3] = tau_coeff(0.3f, rate); /* fast attack gain smoothing */
+    c[4] = tau_coeff(2.0f, rate); /* smooth release */
 }
 
 static void design_slot(AhAdvBank *b, int slot)
@@ -1323,8 +1321,9 @@ static void design_slot(AhAdvBank *b, int slot)
         break;
     case AH_ADV_CENTRE_PUNCH:
         design_transient(c, rate);
-        design_lowpass(&f[0], 150.f, 0.707f, rate);
-        design_bandpass(&f[1], 3000.f, 0.7f, rate);
+        design_bandpass(&f[0], 265.f, 0.52f, rate);
+        design_bandpass(&f[1], 3000.f, 0.75f, rate);
+        design_bandpass(&f[2], 270.f, 0.70f, rate);
         c[5] = decay_ms(100.f, rate);
         c[6] = p[3];
         c[7] = tau_coeff(0.5f, rate);
@@ -1660,23 +1659,61 @@ static void dyn_band(const AhBq *f, const float *c, AhSlotMem *m, float *x, floa
 
 static float transient_onset(const float *pk)
 {
-    return fmaxf(0.f, lin2db(pk[0] + 1e-4f) - lin2db(pk[1] + 1e-4f));
+    const float fast_db = 10.f * log10f(pk[2] + 1e-8f) + 80.f;
+    return pk[6] < 0.01f ? 0.f : fmaxf(0.f, fast_db - pk[5] - 2.3f);
 }
 
-/* Onset = a peak detector running ahead of its own smoothed copy.
- * Tail = a long-release detector sitting above a short-release one.
- * Both are level ratios, so quiet and loud hits get the same treatment. */
-static float transient_gain(float *pk, const float *c, float det, float attack, float sustain)
+/* 0.5 ms RMS envelope against a 3-stage valley-lagged dB baseline (~45 ms),
+ * with slow band-power matching so boosting hits doesn't bloat the middle. */
+static float transient_gain(float *pk, const float *c, float det, float sig, float attack,
+                            float sustain, bool tuck_body)
 {
-    pk[0] = fmaxf(det, pk[0] * c[0]);
-    pk[1] += c[1] * (pk[0] - pk[1]);
-    pk[2] = fmaxf(det, pk[2] * c[2]);
-    pk[3] = fmaxf(det, pk[3] * c[3]);
-    const float onset = transient_onset(pk);
-    const float tail = lin2db(pk[3] + 1e-4f) - lin2db(pk[2] + 1e-4f);
-    const float want = clampf((onset * attack + tail * sustain) * 0.01f, -12.f, 12.f);
-    pk[4] += c[4] * (want - pk[4]);
-    return db2lin(pk[4]);
+    if (pk[9] == 0.f) {
+        pk[7] = pk[8] = 1e-6f;
+        pk[9] = pk[10] = 1.f;
+    }
+    pk[0] += det * det;
+    pk[11] += sig * sig;
+    if ((pk[1] += 1.f) >= c[0]) {
+        const float p = pk[0] / c[0];
+        const float ps = pk[11] / c[0];
+        pk[0] = 0.f;
+        pk[1] = 0.f;
+        pk[11] = 0.f;
+        pk[2] += 0.1813f * (p - pk[2]);
+        const float fdb = 10.f * log10f(pk[2] + 1e-8f) + 80.f;
+        if (pk[6] < 0.01f) {
+            pk[3] = pk[4] = pk[5] = pk[6] = fdb > 0.01f ? fdb : 0.01f;
+        } else {
+            pk[3] += (fdb < pk[3] ? 0.0952f : 0.0328f) * (fdb - pk[3]);
+            pk[4] += (pk[3] < pk[4] ? 0.0952f : 0.0328f) * (pk[3] - pk[4]);
+            pk[5] += (pk[4] < pk[5] ? 0.0952f : 0.0328f) * (pk[4] - pk[5]);
+            pk[6] += 0.0025f * (fdb - pk[6]);
+        }
+        const float diff = fdb - pk[5];
+        const float tail = fmaxf(0.f, pk[6] - fdb);
+        float atk_db;
+        if (tuck_body) {
+            atk_db = diff > 2.2f ? fminf((diff - 2.2f) * 4.5f, 15.0f)
+                                 : (attack > 0.f && diff < -0.3f ? -fminf(tail * 1.45f, 4.4f) : 0.f);
+        } else {
+            atk_db = fminf(fmaxf(0.f, diff - 2.6f) * 2.8f, 9.5f);
+        }
+        const float want =
+            clampf((atk_db * attack + tail * sustain * 1.5f) * 0.01f, -12.f, 14.5f);
+        const float raw_g = db2lin(want);
+        pk[7] += 0.00042f * (ps - pk[7]);
+        pk[8] += 0.00042f * (ps * raw_g * raw_g - pk[8]);
+        const float target = tuck_body ? 1.05f : 1.02f;
+        const float floor_g = tuck_body ? 0.43f : 0.76f;
+        const float norm = (sustain == 0.f && attack > 0.f)
+                               ? clampf(sqrtf(target * (pk[7] + 1e-9f) / (pk[8] + 1e-9f)),
+                                        floor_g, 1.05f)
+                               : 1.f;
+        pk[9] = raw_g * norm;
+    }
+    pk[10] += (pk[9] > pk[10] ? c[3] : c[4]) * (pk[9] - pk[10]);
+    return pk[10];
 }
 
 static void run_slot(AhAdvancedEngine *e, const AhAdvBank *b, int slot, float *l, float *r)
@@ -1771,24 +1808,26 @@ static void run_slot(AhAdvancedEngine *e, const AhAdvBank *b, int slot, float *l
         break;
     }
     case AH_ADV_TRANSIENT: {
-        const float g = transient_gain(m->env, c, fmaxf(fabsf(x[0]), fabsf(x[1])), p[0], p[1]);
+        const float d = fmaxf(fabsf(x[0]), fabsf(x[1]));
+        const float g = transient_gain(m->env, c, d, d, p[0], p[1], false);
         EACH_CH x[ch] *= g;
         break;
     }
     case AH_ADV_CENTRE_PUNCH: {
-        /* Shape thump (<150 Hz) and snap (~3 kHz) in the centre, and dip
+        /* Shape upper-bass punch (~265 Hz) and snap (~3 kHz) in the centre, and dip
          * everything else briefly on centre onsets so hits clear room without raising peaks. */
         const float mid = 0.5f * (x[0] + x[1]);
         float side = 0.5f * (x[0] - x[1]);
         const float lo = bq_run(&f[0], &m->z[0][0], mid);
         const float hi = bq_run(&f[1], &m->z[0][1], mid);
-        const float gt = transient_gain(&m->env[0], c, fabsf(lo), p[0], p[2]);
-        const float gs = transient_gain(&m->env[5], c, fabsf(hi), p[1], 0.f);
-        const float onset = transient_onset(&m->env[0]) + transient_onset(&m->env[5]);
+        const float det_lo = bq_run(&f[2], &m->z[0][2], lo);
+        const float gt = transient_gain(&m->env[0], c, det_lo, lo, p[0], p[2], true);
+        const float gs = transient_gain(&m->env[12], c, hi, hi, p[1], 0.f, false);
+        const float onset = transient_onset(&m->env[0]) + transient_onset(&m->env[12]);
         const float dip = clampf(onset / 3.f, 0.f, 1.f);
-        m->env[10] = fmaxf(dip, m->env[10] * c[5]);
-        m->env[11] += (m->env[10] > m->env[11] ? c[7] : c[4]) * (m->env[10] - m->env[11]);
-        const float duck = c[6] > 0.f ? db2lin(-c[6] * m->env[11]) : 1.f;
+        m->env[24] = fmaxf(dip, m->env[24] * c[5]);
+        m->env[25] += (m->env[24] > m->env[25] ? c[7] : c[4]) * (m->env[24] - m->env[25]);
+        const float duck = c[6] > 0.f ? db2lin(-c[6] * m->env[25]) : 1.f;
         const float rest = mid - lo - hi;
         const float out = lo * gt + hi * gs + rest * duck;
         side *= duck;
