@@ -2281,7 +2281,9 @@ void ah_pw_eq_set_eq_active(AhPipewireEq *eq, bool active)
 {
     if (!eq)
         return;
+    pthread_mutex_lock(&eq->dsp_lock); /* the RT thread redesigns from these */
     eq->eq_active = active;
+    pthread_mutex_unlock(&eq->dsp_lock);
     rebuild_dsp(eq);
     if (eq->loop && eq->core && !atomic_load(&eq->disconnected)) {
         pw_thread_loop_lock(eq->loop);
@@ -2297,9 +2299,11 @@ int ah_pw_eq_apply_bands(AhPipewireEq *eq, const AhEqBand *bands, int n_bands)
     if (n_bands > AH_EQ_BANDS_MAX)
         n_bands = AH_EQ_BANDS_MAX;
 
+    pthread_mutex_lock(&eq->dsp_lock);
     eq->n_bands = n_bands;
     memset(eq->bands, 0, sizeof(eq->bands));
     memcpy(eq->bands, bands, sizeof(AhEqBand) * (size_t)n_bands);
+    pthread_mutex_unlock(&eq->dsp_lock);
 
     rebuild_dsp(eq);
     if (eq->loop && eq->core && !atomic_load(&eq->disconnected)) {
@@ -2314,17 +2318,17 @@ int ah_pw_eq_apply_effects(AhPipewireEq *eq, const AhEffectsState *fx)
 {
     if (!eq || !fx)
         return -1;
-    if (eq->loop && eq->core && !atomic_load(&eq->disconnected)) {
+    const bool live = eq->loop && eq->core && !atomic_load(&eq->disconnected);
+    if (live)
         pw_thread_loop_lock(eq->loop);
-        eq->fx = *fx;
-        ah_effects_clamp(&eq->fx);
-        rebuild_dsp(eq); /* first, so the target reads the new preamp */
+    pthread_mutex_lock(&eq->dsp_lock);
+    eq->fx = *fx;
+    ah_effects_clamp(&eq->fx);
+    pthread_mutex_unlock(&eq->dsp_lock);
+    rebuild_dsp(eq); /* first, so the target reads the new preamp */
+    if (live) {
         sync_hw_boost_locked(eq, eq->enabled ? hw_boost_want(eq) : 1.f, true);
         pw_thread_loop_unlock(eq->loop);
-    } else {
-        eq->fx = *fx;
-        ah_effects_clamp(&eq->fx);
-        rebuild_dsp(eq);
     }
     return 0;
 }
@@ -2333,9 +2337,9 @@ int ah_pw_eq_apply_advanced(AhPipewireEq *eq, const AhAdvancedState *adv)
 {
     if (!eq || !adv)
         return -1;
+    pthread_mutex_lock(&eq->dsp_lock);
     eq->adv_state = *adv;
     ah_advanced_clamp(&eq->adv_state);
-    pthread_mutex_lock(&eq->dsp_lock);
     if (eq->adv)
         ah_advanced_apply(eq->adv, &eq->adv_state,
                           eq->process_rate ? eq->process_rate : 48000);
