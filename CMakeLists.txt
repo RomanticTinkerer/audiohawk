@@ -172,7 +172,10 @@ if(HAVE_GTK_UI)
     install(TARGETS audiohawk-gtk RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     install(FILES data/css/audiohawk.css DESTINATION ${CMAKE_INSTALL_DATADIR}/audiohawk)
     install(DIRECTORY data/icons/ DESTINATION ${CMAKE_INSTALL_DATADIR}/audiohawk/icons
-            FILES_MATCHING PATTERN "*.svg")
+            FILES_MATCHING
+            # The app icon theme is installed above, under share/icons.
+            PATTERN "hicolor" EXCLUDE
+            PATTERN "*.svg")
     install(DIRECTORY data/appicon/tray/
             DESTINATION ${CMAKE_INSTALL_DATADIR}/audiohawk/tray
             FILES_MATCHING PATTERN "*.png")
