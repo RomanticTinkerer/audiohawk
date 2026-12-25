@@ -90,7 +90,9 @@ int ah_app_profiles_upsert(AhAppProfileStore *store,
                            AhProfileId profile,
                            bool enabled)
 {
-    if (!store || !app_name || !app_name[0])
+    /* '|' and newlines are the file's separators; a cut-off name never matches again. */
+    if (!store || !app_name || !app_name[0] || strpbrk(app_name, "|\r\n") ||
+        strlen(app_name) >= AH_APP_NAME_MAX)
         return -1;
 
     for (size_t i = 0; i < store->count; ++i) {

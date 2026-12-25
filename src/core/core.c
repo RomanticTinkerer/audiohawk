@@ -1,5 +1,6 @@
 #include "audiohawk/core.h"
 
+#include <math.h>
 #include <string.h>
 
 int ah_core_sync_pipeline(AhCore *core)
@@ -183,7 +184,7 @@ int ah_core_set_profile(AhCore *core, AhProfileId profile)
         return -1;
     const AhProfileDef *def = ah_profile_by_id(profile);
     const int boost = core->effects.volume_boost;
-    core->settings.profile = profile;
+    core->settings.profile = def->id;
     core->effects = def->fx;
     core->effects.volume_boost = boost; /* profiles set the sound, not the loudness */
     ah_effects_clamp(&core->effects);
@@ -203,7 +204,7 @@ int ah_core_set_intel(AhCore *core, AhIntelMode intel)
 {
     if (!core)
         return -1;
-    core->settings.intel = intel;
+    core->settings.intel = ah_intel_by_id(intel)->id;
     int r = ah_core_apply_listening(core);
     ah_settings_save(&core->settings);
     ah_eq_state_save(&core->equalizer);
@@ -238,7 +239,7 @@ int ah_core_set_start_on_startup(AhCore *core, bool enabled)
 
 int ah_core_set_eq_preset(AhCore *core, AhEqPresetId preset)
 {
-    if (!core)
+    if (!core || (int)preset < 0 || (int)preset >= AH_EQ_PRESET_COUNT)
         return -1;
     ah_eq_apply_preset(&core->equalizer, preset);
     int r = ah_core_refresh_eq(core);
@@ -271,7 +272,7 @@ int ah_core_set_band_gain(AhCore *core, int index, float gain_db)
 {
     if (!core)
         return -1;
-    if (index < 0 || index >= (int)core->equalizer.band_count)
+    if (index < 0 || index >= (int)core->equalizer.band_count || isnan(gain_db))
         return -1;
 
     if (gain_db > 12.f)

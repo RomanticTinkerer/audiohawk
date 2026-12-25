@@ -1,0 +1,149 @@
+/* Config saves and core API guards. Runs on a throwaway XDG_CONFIG_HOME with
+ * PipeWire stubbed out, so it never touches real settings or audio. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#include "audiohawk/core.h"
+
+#include <math.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct AhPipewireEq {
+    int unused;
+};
+static AhPipewireEq g_stub;
+
+AhPipewireEq *ah_pw_eq_create(void) { return &g_stub; }
+void ah_pw_eq_destroy(AhPipewireEq *eq) { (void)eq; }
+int ah_pw_eq_enable(AhPipewireEq *eq, bool on) { (void)eq; (void)on; return 0; }
+void ah_pw_eq_set_eq_active(AhPipewireEq *eq, bool on) { (void)eq; (void)on; }
+int ah_pw_eq_apply_bands(AhPipewireEq *eq, const AhEqBand *b, int n)
+{ (void)eq; (void)b; (void)n; return 0; }
+int ah_pw_eq_apply_effects(AhPipewireEq *eq, const AhEffectsState *fx)
+{ (void)eq; (void)fx; return 0; }
+int ah_pw_eq_apply_advanced(AhPipewireEq *eq, const AhAdvancedState *a)
+{ (void)eq; (void)a; return 0; }
+
+static int failures;
+#define CHECK(x)                                                   \
+    do {                                                           \
+        if (!(x)) {                                                \
+            fprintf(stderr, "line %d: %s\n", __LINE__, #x);        \
+            ++failures;                                            \
+        }                                                          \
+    } while (0)
+
+static void file_limit(rlim_t bytes)
+{
+    struct rlimit r;
+    getrlimit(RLIMIT_FSIZE, &r);
+    r.rlim_cur = bytes;
+    setrlimit(RLIMIT_FSIZE, &r);
+}
+
+/* A write that dies halfway (disk full, crash) must leave the old file alone. */
+static void test_failed_save_keeps_old_file(void)
+{
+    static AhAppProfileStore apps, apps_back;
+    AhSettings s, back;
+    ah_settings_defaults(&s);
+    s.profile = AH_PROFILE_SLEEP;
+    s.start_on_startup = true;
+    CHECK(ah_settings_save(&s) == 0);
+    ah_app_profiles_init(&apps);
+    CHECK(ah_app_profiles_upsert(&apps, "mpv", AH_PROFILE_MOVIE, true) == 0);
+    CHECK(ah_autostart_set(true) == 0);
+
+    signal(SIGXFSZ, SIG_IGN);
+    struct rlimit old;
+    getrlimit(RLIMIT_FSIZE, &old);
+    file_limit(16);
+    const int settings_rc = ah_settings_save(&s);
+    const int apps_rc = ah_app_profiles_save(&apps);
+    const int autostart_rc = ah_autostart_set(true);
+    file_limit(old.rlim_cur);
+
+    CHECK(settings_rc != 0);
+    CHECK(apps_rc != 0);
+    CHECK(autostart_rc != 0);
+    ah_settings_load(&back);
+    CHECK(back.profile == AH_PROFILE_SLEEP && back.start_on_startup);
+    ah_app_profiles_load(&apps_back);
+    CHECK(apps_back.count == 1 && apps_back.entries[0].profile == AH_PROFILE_MOVIE);
+    CHECK(ah_autostart_is_installed());
+}
+
+/* Dotfile managers symlink config files; saving must not replace the link. */
+static void test_save_follows_symlink(void)
+{
+    char path[640], real[640];
+    snprintf(path, sizeof(path), "%s/settings.conf", ah_config_dir());
+    snprintf(real, sizeof(real), "%s/settings.real", ah_config_dir());
+    CHECK(rename(path, real) == 0 && symlink(real, path) == 0);
+    AhSettings s, back;
+    ah_settings_defaults(&s);
+    s.profile = AH_PROFILE_GAME;
+    CHECK(ah_settings_save(&s) == 0);
+    struct stat st;
+    CHECK(lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
+    ah_settings_load(&back);
+    CHECK(back.profile == AH_PROFILE_GAME);
+}
+
+static void test_app_names(void)
+{
+    static AhAppProfileStore apps;
+    char longname[AH_APP_NAME_MAX + 10];
+    memset(longname, 'x', sizeof(longname) - 1);
+    longname[sizeof(longname) - 1] = '\0';
+    ah_app_profiles_init(&apps);
+    CHECK(ah_app_profiles_upsert(&apps, "a|3|1", AH_PROFILE_MUSIC, true) != 0);
+    CHECK(ah_app_profiles_upsert(&apps, "a\nevil", AH_PROFILE_MUSIC, true) != 0);
+    CHECK(ah_app_profiles_upsert(&apps, longname, AH_PROFILE_MUSIC, true) != 0);
+    CHECK(apps.count == 0);
+}
+
+static void test_core_rejects_bad_values(void)
+{
+    static AhCore core;
+    CHECK(ah_core_init(&core) == 0);
+    const float before = core.equalizer.bands[1].gain_db;
+    CHECK(ah_core_set_band_gain(&core, 1, NAN) != 0);
+    CHECK(core.equalizer.bands[1].gain_db == before);
+    ah_core_set_profile(&core, (AhProfileId)99);
+    CHECK(core.settings.profile == AH_PROFILE_MUSIC);
+    ah_core_set_intel(&core, (AhIntelMode)99);
+    CHECK(core.settings.intel == AH_INTEL_OFF);
+    CHECK(ah_core_set_eq_preset(&core, (AhEqPresetId)500) != 0);
+    ah_core_shutdown(&core);
+}
+
+int main(void)
+{
+    char dir[] = "/tmp/audiohawk-config-test-XXXXXX";
+    if (!mkdtemp(dir) || setenv("XDG_CONFIG_HOME", dir, 1) != 0)
+        return 1;
+
+    test_failed_save_keeps_old_file();
+    test_save_follows_symlink();
+    test_app_names();
+    test_core_rejects_bad_values();
+
+    static const char *files[] = {
+        "audiohawk/settings.conf", "audiohawk/settings.real", "audiohawk/effects.conf",
+        "audiohawk/advanced.conf", "audiohawk/equalizer.conf", "audiohawk/app_profiles.conf",
+        "autostart/audiohawk.desktop", "audiohawk", "autostart", ""
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(*files); ++i) {
+        char path[640];
+        snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
+        remove(path);
+    }
+    return failures ? 1 : 0;
+}

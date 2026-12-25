@@ -42,6 +42,24 @@ if(BUILD_TESTING)
         target_compile_options(audiohawk_eq_test PRIVATE -Wall -Wextra -Werror)
     endif()
     add_test(NAME eq COMMAND audiohawk_eq_test)
+    if(UNIX)
+        add_executable(audiohawk_config_test
+            tests/config_test.c
+            src/core/core.c
+            src/core/config.c
+            src/core/app_profiles.c
+            src/core/profiles.c
+            src/core/equalizer.c
+            src/core/effects.c
+            src/core/advanced.c
+            src/core/dsp.c
+            src/core/spatial.c
+            src/core/pitch.c)
+        target_include_directories(audiohawk_config_test PRIVATE include)
+        target_link_libraries(audiohawk_config_test PRIVATE m)
+        target_compile_options(audiohawk_config_test PRIVATE -Wall -Wextra -Werror)
+        add_test(NAME config COMMAND audiohawk_config_test)
+    endif()
 endif()
 if(AUDIOHAWK_DSP_TESTS_ONLY)
     return()
