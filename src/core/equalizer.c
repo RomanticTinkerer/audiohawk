@@ -156,12 +156,6 @@ void ah_eq_apply_gains10(AhEqualizerState *st, const float gains10[10])
             st->bands[i].gain_db = clampf(
                 interp_gain(k_freq_10, gains10, 10, dst_f[i]), -12.f, 12.f);
     }
-
-    /* Presets must not clear air (≥ ~7 kHz). */
-    for (int i = 0; i < n; ++i) {
-        if (st->bands[i].freq_hz >= 7000.f && st->bands[i].gain_db < 0.f)
-            st->bands[i].gain_db = 0.f;
-    }
 }
 
 AhEqPresetId ah_eq_preset_for_profile(AhProfileId profile)

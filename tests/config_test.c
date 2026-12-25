@@ -104,6 +104,27 @@ static void test_failed_save_keeps_old_file(void)
     CHECK(adv_back.on[AH_ADV_TUBE]);
 }
 
+/* What plays while following Home is the composed curve, treble cuts included. */
+static void test_profiles_keep_their_cuts(void)
+{
+    static AhCore core;
+    CHECK(ah_core_init(&core) == 0);
+    for (int p = 0; p < AH_PROFILE_COUNT; ++p) {
+        for (int m = 0; m < AH_INTEL_COUNT; ++m) {
+            AhEqBand want[AH_EQ_BANDS];
+            ah_compose_eq((AhProfileId)p, (AhIntelMode)m, want);
+            ah_core_set_profile(&core, (AhProfileId)p);
+            ah_core_set_intel(&core, (AhIntelMode)m);
+            for (int i = 0; i < AH_EQ_BANDS; ++i)
+                CHECK(core.equalizer.bands[i].gain_db == want[i].gain_db);
+        }
+    }
+    ah_core_set_intel(&core, AH_INTEL_OFF);
+    ah_core_set_profile(&core, AH_PROFILE_SLEEP);
+    CHECK(core.equalizer.bands[9].gain_db == -7.f);
+    ah_core_shutdown(&core);
+}
+
 static void test_save_follows_symlink(void)
 {
     char path[640], real[640];
@@ -267,6 +288,7 @@ int main(void)
     test_save_follows_symlink();
     test_app_names();
     test_core_rejects_bad_values();
+    test_profiles_keep_their_cuts();
 
     static const char *files[] = {
         "audiohawk/settings.conf", "audiohawk/settings.real", "audiohawk/effects.conf",

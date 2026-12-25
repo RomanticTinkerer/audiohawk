@@ -73,6 +73,18 @@ int main(void)
     CHECK(ah_eq_state_load(&st) == 0);
     CHECK(st.bands[0].gain_db == 0.f);
 
+    /* No graphic preset cuts the air band. Profiles may (Sleep, Study). */
+    static const AhBandCount counts[] = { AH_BANDS_10, AH_BANDS_15, AH_BANDS_20 };
+    for (int c = 0; c < 3; ++c) {
+        ah_eq_state_defaults(&st);
+        ah_eq_set_band_count(&st, counts[c]);
+        for (int i = 0; i < AH_EQ_PRESET_CUSTOM; ++i) {
+            ah_eq_apply_preset(&st, (AhEqPresetId)i);
+            for (int b = 0; b < (int)counts[c]; ++b)
+                CHECK(st.bands[b].freq_hz < 7000.f || st.bands[b].gain_db >= 0.f);
+        }
+    }
+
     remove(path);
     CHECK(test_rmdir(config_dir) == 0);
     printf("eq tests passed\n");
