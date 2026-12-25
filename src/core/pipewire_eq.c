@@ -84,6 +84,7 @@ typedef struct {
     uint32_t device_id;
     int card_profile_device;
     bool has_device_route;
+    char link_group[128]; /* virtual sinks: shared with their playback stream */
 } AhNode;
 
 typedef struct {
@@ -92,7 +93,9 @@ typedef struct {
     bool route;     /* false = blocklisted / pinned elsewhere */
     bool inspected; /* false while waiting for initial pw_node_info */
     bool wait_sink; /* pin seen before we knew the hardware sink name */
+    bool moved;     /* we wrote its target metadata, so we have to clear it */
     char target[256];
+    char link_group[128];
 } AhStream;
 
 /* Registry globals omit target.object / stream.capture.sink. Bind the node
@@ -129,6 +132,7 @@ struct AhPipewireEq {
     struct spa_hook registry_listener;
 
     struct pw_metadata *metadata;
+    uint32_t metadata_id;
     struct spa_hook metadata_listener;
     bool have_metadata;
 
@@ -463,9 +467,8 @@ static void hw_boost_file_save(float hw_part);
 static void dlog(const char *fmt, ...);
 static void refresh_waiting_stream_routes(AhPipewireEq *eq);
 static void destroy_stream_inspect(AhPipewireEq *eq, uint32_t id);
-static void set_stream_target(AhPipewireEq *eq, uint32_t stream_id,
-                              uint64_t target_serial, uint32_t target_id);
-static void clear_stream_target(AhPipewireEq *eq, uint32_t stream_id);
+static void set_stream_target(AhPipewireEq *eq, AhStream *s);
+static void clear_stream_target(AhPipewireEq *eq, AhStream *s);
 
 static void remove_node(AhPipewireEq *eq, uint32_t id)
 {
@@ -599,20 +602,27 @@ static void track_output_stream(AhPipewireEq *eq, uint32_t id, uint64_t serial)
     s->serial = serial;
 }
 
-static void apply_stream_route(AhPipewireEq *eq, AhStream *s, bool was_routed)
+/* The playback half of the virtual sink we output to: moving it onto us loops. */
+static bool loops_back(AhPipewireEq *eq, const AhStream *s)
+{
+    const AhNode *hw = s->link_group[0] ? find_node_name(eq, eq->hardware_sink) : NULL;
+    return hw && strcmp(hw->link_group, s->link_group) == 0;
+}
+
+static void apply_stream_route(AhPipewireEq *eq, AhStream *s)
 {
     if (!eq->enabled || !eq->sink_id || !eq->sink_serial)
         return;
-    if (s->route && !was_routed)
-        set_stream_target(eq, s->id, eq->sink_serial, eq->sink_id);
-    else if (!s->route && was_routed)
-        clear_stream_target(eq, s->id);
+    const bool want = s->route && !loops_back(eq, s);
+    if (want && !s->moved)
+        set_stream_target(eq, s);
+    else if (!want && s->moved)
+        clear_stream_target(eq, s);
 }
 
 static void decide_stream_route(AhPipewireEq *eq, AhStream *s, const struct spa_dict *props)
 {
     const char *target = stream_pin_target(props);
-    const bool was_routed = s->route;
     snprintf(s->target, sizeof(s->target), "%s", target ? target : "");
     s->inspected = true;
     s->wait_sink = false;
@@ -632,7 +642,7 @@ static void decide_stream_route(AhPipewireEq *eq, AhStream *s, const struct spa_
          spa_dict_lookup(props, PW_KEY_STREAM_CAPTURE_SINK)
              ? spa_dict_lookup(props, PW_KEY_STREAM_CAPTURE_SINK)
              : "-");
-    apply_stream_route(eq, s, was_routed);
+    apply_stream_route(eq, s);
     /* A stream we waited to inspect turned out pinned elsewhere; unblock Smart Boost. */
     if (!s->route && eq->enabled && atomic_load(&eq->hw_pending) > 0.f)
         sync_hw_boost_locked(eq, hw_boost_want(eq), false);
@@ -651,7 +661,7 @@ static void refresh_waiting_stream_routes(AhPipewireEq *eq)
         s->route = pin_allows_route(eq, s->target);
         dlog("stream %u route=%s target=%s (sinks known)\n", s->id,
              s->route ? "true" : "false", s->target[0] ? s->target : "-");
-        apply_stream_route(eq, s, false);
+        apply_stream_route(eq, s);
         if (!s->route)
             unblocked = true;
     }
@@ -687,9 +697,21 @@ static void on_stream_node_info(void *data, const struct pw_node_info *info)
     AhPipewireEq *eq = data;
     if (!info || !info->props)
         return;
+    const char *group = spa_dict_lookup(info->props, PW_KEY_NODE_LINK_GROUP);
     AhStream *s = find_stream_id(eq, info->id);
-    if (!s)
+    if (!s) {
+        AhNode *n = find_node_id(eq, info->id); /* a virtual sink */
+        if (!n || !group)
+            return;
+        snprintf(n->link_group, sizeof(n->link_group), "%s", group);
+        for (int i = 0; i < eq->n_streams; ++i) {
+            if (eq->streams[i].moved && loops_back(eq, &eq->streams[i]))
+                clear_stream_target(eq, &eq->streams[i]);
+        }
         return;
+    }
+    if (group)
+        snprintf(s->link_group, sizeof(s->link_group), "%s", group);
     if (s->inspected && !(info->change_mask & PW_NODE_CHANGE_MASK_PROPS))
         return;
     decide_stream_route(eq, s, info->props);
@@ -789,6 +811,9 @@ static void add_or_update_node(AhPipewireEq *eq, uint32_t id, const struct spa_d
             if (s)
                 decide_stream_route(eq, s, props);
         }
+    } else if (!n->has_device_route && strncmp(mclass, "Audio/Sink", 10) == 0 &&
+               strcmp(name, AH_NODE_NAME) != 0) {
+        (void)bind_stream_inspect(eq, id); /* for its node.link-group */
     }
 }
 
@@ -948,24 +973,25 @@ static const struct pw_metadata_events metadata_events = {
 };
 
 /* EasyEffects injection: ask WirePlumber to move the stream onto our sink. */
-static void set_stream_target(AhPipewireEq *eq, uint32_t stream_id,
-                              uint64_t target_serial, uint32_t target_id)
+static void set_stream_target(AhPipewireEq *eq, AhStream *s)
 {
-    if (!eq->metadata || !target_id || !target_serial)
+    if (!eq->metadata || !eq->sink_id || !eq->sink_serial)
         return;
     char buf[32];
-    snprintf(buf, sizeof(buf), "%u", target_id);
-    pw_metadata_set_property(eq->metadata, stream_id, "target.node", "Spa:Id", buf);
-    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)target_serial);
-    pw_metadata_set_property(eq->metadata, stream_id, "target.object", "Spa:Id", buf);
+    snprintf(buf, sizeof(buf), "%u", eq->sink_id);
+    pw_metadata_set_property(eq->metadata, s->id, "target.node", "Spa:Id", buf);
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)eq->sink_serial);
+    pw_metadata_set_property(eq->metadata, s->id, "target.object", "Spa:Id", buf);
+    s->moved = true;
 }
 
-static void clear_stream_target(AhPipewireEq *eq, uint32_t stream_id)
+static void clear_stream_target(AhPipewireEq *eq, AhStream *s)
 {
     if (!eq->metadata)
         return;
-    pw_metadata_set_property(eq->metadata, stream_id, "target.node", NULL, NULL);
-    pw_metadata_set_property(eq->metadata, stream_id, "target.object", NULL, NULL);
+    pw_metadata_set_property(eq->metadata, s->id, "target.node", NULL, NULL);
+    pw_metadata_set_property(eq->metadata, s->id, "target.object", NULL, NULL);
+    s->moved = false;
 }
 
 static void route_streams_to_sink(AhPipewireEq *eq)
@@ -973,15 +999,20 @@ static void route_streams_to_sink(AhPipewireEq *eq)
     if (!eq->sink_id || !eq->sink_serial)
         return;
     for (int i = 0; i < eq->n_streams; ++i) {
-        if (eq->streams[i].route)
-            set_stream_target(eq, eq->streams[i].id, eq->sink_serial, eq->sink_id);
+        AhStream *s = &eq->streams[i];
+        if (s->route && !loops_back(eq, s))
+            set_stream_target(eq, s);
+        else if (s->moved)
+            clear_stream_target(eq, s);
     }
 }
 
 static void unroute_streams(AhPipewireEq *eq)
 {
-    for (int i = 0; i < eq->n_streams; ++i)
-        clear_stream_target(eq, eq->streams[i].id);
+    for (int i = 0; i < eq->n_streams; ++i) {
+        if (eq->streams[i].moved)
+            clear_stream_target(eq, &eq->streams[i]);
+    }
 }
 
 static void on_registry_global(void *data, uint32_t id, uint32_t permissions,
@@ -1009,6 +1040,9 @@ static void on_registry_global(void *data, uint32_t id, uint32_t permissions,
                 pw_metadata_add_listener(eq->metadata, &eq->metadata_listener,
                                          &metadata_events, eq);
                 eq->have_metadata = true;
+                eq->metadata_id = id;
+                if (eq->enabled)
+                    route_streams_to_sink(eq); /* a restart emptied the targets */
             }
         }
     }
@@ -1019,6 +1053,15 @@ static void on_registry_global_remove(void *data, uint32_t id)
     AhPipewireEq *eq = data;
     remove_port(eq, id);
     remove_node(eq, id);
+    if (eq->metadata && eq->metadata_id == id) {
+        /* WirePlumber is restarting: bind the next one and route again. */
+        spa_hook_remove(&eq->metadata_listener);
+        pw_proxy_destroy((struct pw_proxy *)eq->metadata);
+        eq->metadata = NULL;
+        eq->have_metadata = false;
+        for (int i = 0; i < eq->n_streams; ++i)
+            eq->streams[i].moved = false;
+    }
     /* A stream left the speakers; the Smart Boost raise may be waiting on it. */
     if (remove_link(eq, id) && eq->enabled && atomic_load(&eq->hw_pending) > 0.f)
         sync_hw_boost_locked(eq, hw_boost_want(eq), false);
