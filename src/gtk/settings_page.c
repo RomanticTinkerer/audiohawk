@@ -2,6 +2,7 @@
 
 #include "icons.h"
 
+#include <math.h>
 #include <stdio.h>
 
 typedef struct {
@@ -43,7 +44,7 @@ typedef struct {
 
 static int scale_int(GtkWidget *scale)
 {
-    return (int)(gtk_range_get_value(GTK_RANGE(scale)) + 0.5);
+    return (int)lround(gtk_range_get_value(GTK_RANGE(scale))); /* pitch goes negative */
 }
 
 static void set_scale(GtkWidget *scale, int value)
