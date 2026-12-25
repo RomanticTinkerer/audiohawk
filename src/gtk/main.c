@@ -511,6 +511,7 @@ static void on_activate(GtkApplication *app, gpointer user_data)
     GtkWidget *menu_btn = gtk_menu_button_new();
     gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(menu_btn), "open-menu-symbolic");
     gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(menu_btn), G_MENU_MODEL(menu));
+    gtk_accessible_update_property(GTK_ACCESSIBLE(menu_btn), GTK_ACCESSIBLE_PROPERTY_LABEL, "Main menu", -1);
     adw_header_bar_pack_end(header, menu_btn);
     g_object_unref(menu);
 

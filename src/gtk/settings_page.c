@@ -248,6 +248,7 @@ static AdwActionRow *make_slider_row(const char *title,
         adw_action_row_set_subtitle(row, subtitle);
     adw_action_row_add_prefix(row, ah_icon_image(icon, 22));
     adw_action_row_add_suffix(row, scale);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(scale), GTK_ACCESSIBLE_PROPERTY_LABEL, title, -1);
     adw_action_row_set_activatable_widget(row, NULL);
     return row;
 }

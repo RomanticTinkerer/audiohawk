@@ -233,6 +233,9 @@ static void rebuild_sliders(EqPage *p)
         gtk_widget_set_size_request(scale, -1, 160);
         gtk_range_set_value(GTK_RANGE(scale), p->core->equalizer.bands[i].gain_db);
         g_object_set_data(G_OBJECT(scale), "band-index", GINT_TO_POINTER(i));
+        char name[48];
+        snprintf(name, sizeof(name), "%s Hz gain", fbuf);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(scale), GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
 
         char gbuf[16];
         snprintf(gbuf, sizeof(gbuf), "%+.0f", p->core->equalizer.bands[i].gain_db);

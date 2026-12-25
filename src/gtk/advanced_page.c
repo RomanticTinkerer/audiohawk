@@ -388,6 +388,9 @@ static GtkWidget *make_param_row(AdvPage *p, int slot, int i)
     gtk_label_set_xalign(GTK_LABEL(unit), 0.f);
     gtk_widget_add_css_class(unit, "dim-label");
 
+    gtk_accessible_update_property(GTK_ACCESSIBLE(scale), GTK_ACCESSIBLE_PROPERTY_LABEL, d->label, -1);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(spin), GTK_ACCESSIBLE_PROPERTY_LABEL, d->label, -1);
+
     AdwActionRow *row = ADW_ACTION_ROW(adw_action_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), d->label);
     adw_action_row_add_suffix(row, scale);
