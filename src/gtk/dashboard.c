@@ -153,14 +153,15 @@ static void on_intel_activated(AdwActionRow *row, gpointer user_data)
 
 static void on_manage_chosen(GObject *src, GAsyncResult *res, gpointer user_data)
 {
-    Dash *d = user_data;
+    /* The core, not the page: a reset can rebuild the page while the dialog is open. */
+    AhCore *core = user_data;
     AdwAlertDialog *dlg = ADW_ALERT_DIALOG(src);
     const char *response = adw_alert_dialog_choose_finish(dlg, res);
 
     if (g_strcmp0(response, "seed") == 0) {
-        ah_app_profiles_upsert(&d->core->app_profiles, "firefox", AH_PROFILE_MOVIE, true);
-        ah_app_profiles_upsert(&d->core->app_profiles, "spotify", AH_PROFILE_MUSIC, true);
-        ah_app_profiles_upsert(&d->core->app_profiles, "steam", AH_PROFILE_GAME, true);
+        ah_app_profiles_upsert(&core->app_profiles, "firefox", AH_PROFILE_MOVIE, true);
+        ah_app_profiles_upsert(&core->app_profiles, "spotify", AH_PROFILE_MUSIC, true);
+        ah_app_profiles_upsert(&core->app_profiles, "steam", AH_PROFILE_GAME, true);
     }
 }
 
@@ -189,7 +190,7 @@ static void on_manage_activated(AdwActionRow *row, gpointer user_data)
                             d->page,
                             NULL,
                             on_manage_chosen,
-                            d);
+                            d->core);
 }
 
 static AdwActionRow *make_choice_row(const char *title,
