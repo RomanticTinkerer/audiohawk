@@ -254,15 +254,6 @@ void ah_eq_from_profile_curve(AhEqualizerState *st, const AhEqBand src[AH_EQ_BAN
     ah_eq_apply_gains10(st, gains);
     st->follow_profile = true;
     st->preset = AH_EQ_PRESET_CUSTOM;
-    /* Keep custom slots in sync so band-count changes preserve the curve. */
-    int n = (int)st->band_count;
-    float *dst = st->custom_10;
-    if (n == 15)
-        dst = st->custom_15;
-    else if (n == 20)
-        dst = st->custom_20;
-    for (int i = 0; i < n; ++i)
-        dst[i] = st->bands[i].gain_db;
 }
 
 int ah_eq_state_load(AhEqualizerState *st)

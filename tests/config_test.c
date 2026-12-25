@@ -125,6 +125,29 @@ static void test_profiles_keep_their_cuts(void)
     ah_core_shutdown(&core);
 }
 
+static void test_profile_change_keeps_custom_curve(void)
+{
+    static AhCore core;
+    CHECK(ah_core_init(&core) == 0);
+    CHECK(ah_core_reset(&core) == 0);
+    CHECK(ah_core_set_band_gain(&core, 1, 9.f) == 0);
+    ah_core_set_profile(&core, AH_PROFILE_MOVIE); /* leaves the EQ on Custom */
+    CHECK(core.equalizer.custom_10[1] == 9.f);
+
+    /* Follow the profile again (the state reset leaves behind), then change it. */
+    core.equalizer.follow_profile = true;
+    ah_core_set_profile(&core, AH_PROFILE_SLEEP);
+    ah_core_set_intel(&core, AH_INTEL_WARM);
+    CHECK(core.equalizer.bands[1].gain_db != 9.f);
+    ah_core_shutdown(&core);
+
+    CHECK(ah_core_init(&core) == 0);
+    CHECK(ah_core_set_eq_preset(&core, AH_EQ_PRESET_CUSTOM) == 0);
+    CHECK(core.equalizer.bands[1].gain_db == 9.f);
+    ah_core_shutdown(&core);
+}
+
+/* Dotfile managers symlink config files; saving must not replace the link. */
 static void test_save_follows_symlink(void)
 {
     char path[640], real[640];
@@ -289,6 +312,7 @@ int main(void)
     test_app_names();
     test_core_rejects_bad_values();
     test_profiles_keep_their_cuts();
+    test_profile_change_keeps_custom_curve();
 
     static const char *files[] = {
         "audiohawk/settings.conf", "audiohawk/settings.real", "audiohawk/effects.conf",
