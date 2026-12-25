@@ -592,6 +592,9 @@ int main(int argc, char **argv)
         ah_tray_destroy(shell.tray);
         shell.tray = NULL;
     }
+    /* Quit leaves the window alive; destroy it so icons delete their /tmp files. */
+    if (shell.win)
+        gtk_window_destroy(shell.win);
     g_object_unref(app);
     if (shell.core_inited)
         ah_core_shutdown(&core);
