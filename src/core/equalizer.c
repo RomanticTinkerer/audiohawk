@@ -75,6 +75,8 @@ static const AhEqPresetDef k_presets[AH_EQ_PRESET_COUNT] = {
 
 static float clampf(float v, float lo, float hi)
 {
+    if (v != v) /* a NaN gain from the config file */
+        return 0.f;
     if (v < lo)
         return lo;
     if (v > hi)

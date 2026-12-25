@@ -65,6 +65,14 @@ int main(void)
     CHECK(ah_eq_state_load(&st) == 0);
     CHECK(st.preset == AH_EQ_PRESET_FLAT);
 
+    /* A NaN gain in the file would turn the whole output into NaN. */
+    FILE *f = fopen(path, "w");
+    CHECK(f);
+    fputs("preset=custom\nfollow_profile=false\ncustom10_0=nan\n", f);
+    fclose(f);
+    CHECK(ah_eq_state_load(&st) == 0);
+    CHECK(st.bands[0].gain_db == 0.f);
+
     remove(path);
     CHECK(test_rmdir(config_dir) == 0);
     printf("eq tests passed\n");
