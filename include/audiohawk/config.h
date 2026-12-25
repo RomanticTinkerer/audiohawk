@@ -21,6 +21,7 @@ typedef struct {
 void ah_settings_defaults(AhSettings *s);
 
 /* ~/.config/audiohawk/settings.conf */
+/* Returns 1 on first run (no settings.conf yet). */
 int ah_settings_load(AhSettings *s);
 int ah_settings_save(const AhSettings *s);
 

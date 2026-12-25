@@ -107,9 +107,10 @@ int ah_settings_load(AhSettings *s)
 
     FILE *f = fopen(path, "r");
     if (!f) {
+        const bool first_run = errno == ENOENT;
         /* First run: mirror any existing XDG autostart entry. */
         s->start_on_startup = ah_autostart_is_installed();
-        return 0;
+        return first_run ? 1 : 0;
     }
 
     char line[256];

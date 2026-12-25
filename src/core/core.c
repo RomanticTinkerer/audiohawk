@@ -44,17 +44,31 @@ int ah_core_apply_listening(AhCore *core)
     return ah_core_refresh_eq(core);
 }
 
+/* The profile's effects and Advanced chain. Profiles set the sound, not the loudness. */
+static void load_profile_chain(AhCore *core, const AhProfileDef *def)
+{
+    const int boost = core->effects.volume_boost;
+    core->effects = def->fx;
+    core->effects.volume_boost = boost;
+    ah_effects_clamp(&core->effects);
+    ah_advanced_apply_set(&core->advanced, def->adv);
+    ah_advanced_clamp(&core->advanced);
+    ah_advanced_store_app(&core->advanced); /* no-op unless per-app is on */
+}
+
 int ah_core_init(AhCore *core)
 {
     if (!core)
         return -1;
 
     memset(core, 0, sizeof(*core));
-    ah_settings_load(&core->settings);
+    const bool first_run = ah_settings_load(&core->settings) == 1;
     ah_app_profiles_load(&core->app_profiles);
     ah_eq_state_load(&core->equalizer);
     ah_effects_load(&core->effects);
     ah_advanced_load(&core->advanced);
+    if (first_run)
+        load_profile_chain(core, ah_profile_by_id(core->settings.profile));
 
     core->eq = ah_pw_eq_create();
     if (!core->eq)
@@ -69,6 +83,9 @@ int ah_core_init(AhCore *core)
         (void)ah_core_refresh_eq(core);
 
     (void)ah_core_sync_pipeline(core);
+    /* Write settings.conf now so the next start isn't a first run again. */
+    if (first_run)
+        (void)ah_core_persist(core);
     return 0;
 }
 
@@ -147,6 +164,7 @@ int ah_core_reset(AhCore *core)
     ah_eq_state_defaults(&core->equalizer);
     ah_effects_defaults(&core->effects);
     ah_advanced_defaults(&core->advanced);
+    load_profile_chain(core, ah_profile_by_id(core->settings.profile));
 
     if (core->equalizer.follow_profile)
         (void)ah_core_apply_listening(core);
@@ -183,13 +201,8 @@ int ah_core_set_profile(AhCore *core, AhProfileId profile)
     if (!core)
         return -1;
     const AhProfileDef *def = ah_profile_by_id(profile);
-    const int boost = core->effects.volume_boost;
     core->settings.profile = def->id;
-    core->effects = def->fx;
-    core->effects.volume_boost = boost; /* profiles set the sound, not the loudness */
-    ah_effects_clamp(&core->effects);
-    ah_advanced_apply_set(&core->advanced, def->adv);
-    ah_advanced_clamp(&core->advanced);
+    load_profile_chain(core, def);
     ah_core_apply_listening(core);
     ++core->profile_serial;
     int r = ah_core_sync_pipeline(core);

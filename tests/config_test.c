@@ -124,12 +124,41 @@ static void test_core_rejects_bad_values(void)
     ah_core_shutdown(&core);
 }
 
+static void check_music_chain(const AhCore *core)
+{
+    const AhProfileDef *def = ah_profile_by_id(AH_PROFILE_MUSIC);
+    CHECK(core->effects.bass_level == def->fx.bass_level);
+    CHECK(core->advanced.on[AH_ADV_CENTRE_PUNCH]);
+    CHECK(core->advanced.on[AH_ADV_STEREO_IMAGE]);
+}
+
+/* Must run first: it needs a config dir with no settings.conf. */
+static void test_first_run_and_reset_apply_the_profile(void)
+{
+    static AhCore core;
+    CHECK(ah_core_init(&core) == 0);
+    check_music_chain(&core);
+
+    /* Only the first run does that. Later starts keep what the user set. */
+    AhAdvancedState off = core.advanced;
+    memset(off.on, 0, sizeof(off.on));
+    CHECK(ah_core_set_advanced(&core, &off) == 0);
+    ah_core_shutdown(&core);
+    CHECK(ah_core_init(&core) == 0);
+    CHECK(!core.advanced.on[AH_ADV_CENTRE_PUNCH]);
+
+    CHECK(ah_core_reset(&core) == 0);
+    check_music_chain(&core);
+    ah_core_shutdown(&core);
+}
+
 int main(void)
 {
     char dir[] = "/tmp/audiohawk-config-test-XXXXXX";
     if (!mkdtemp(dir) || setenv("XDG_CONFIG_HOME", dir, 1) != 0)
         return 1;
 
+    test_first_run_and_reset_apply_the_profile();
     test_failed_save_keeps_old_file();
     test_save_follows_symlink();
     test_app_names();
