@@ -470,6 +470,8 @@ static void clear_stream_target(AhPipewireEq *eq, uint32_t stream_id);
 static void remove_node(AhPipewireEq *eq, uint32_t id)
 {
     remove_ports_for_node(eq, id);
+    /* Not only tracked streams: a full stream table can leave a bound proxy behind. */
+    destroy_stream_inspect(eq, id);
     for (int i = 0; i < eq->n_nodes; ++i) {
         if (eq->nodes[i].id == id) {
             eq->nodes[i] = eq->nodes[eq->n_nodes - 1];
@@ -479,7 +481,6 @@ static void remove_node(AhPipewireEq *eq, uint32_t id)
     }
     for (int i = 0; i < eq->n_streams; ++i) {
         if (eq->streams[i].id == id) {
-            destroy_stream_inspect(eq, id);
             eq->streams[i] = eq->streams[eq->n_streams - 1];
             eq->n_streams--;
             break;
