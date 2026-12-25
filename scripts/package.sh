@@ -25,6 +25,8 @@ cmake -S "$ROOT" -B "$WORK/cmake" \
   -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build "$WORK/cmake" -j"$(nproc)"
 DESTDIR="$STAGE" cmake --install "$WORK/cmake"
+# cmake creates parent folders with the builder's umask, often 0775.
+find "$STAGE" -type d -exec chmod 0755 {} +
 
 if [[ ! -x "$STAGE/usr/bin/audiohawk" || ! -x "$STAGE/usr/bin/audiohawk-gtk" ]]; then
   echo "error: expected launcher and GTK binaries after install" >&2
@@ -197,7 +199,7 @@ cp -a "$ROOT/LICENSE" "$TAR_ROOT/" 2>/dev/null || true
 cp -a "$ROOT/README.md" "$TAR_ROOT/" 2>/dev/null || true
 cp -a "$ROOT/CHANGELOG.md" "$TAR_ROOT/" 2>/dev/null || true
 TARBALL="$OUT/${TAR_NAME}.tar.gz"
-tar -C "$WORK/tar" -czf "$TARBALL" "$TAR_NAME"
+tar -C "$WORK/tar" --owner=0 --group=0 --numeric-owner --mode=go-w -czf "$TARBALL" "$TAR_NAME"
 echo "Built $TARBALL"
 cp -a "$ROOT/scripts/install.sh" "$OUT/install.sh"
 (
