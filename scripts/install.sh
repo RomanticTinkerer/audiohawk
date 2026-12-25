@@ -121,8 +121,11 @@ fi
 need_root
 
 echo "Installing AudioHawk to $PREFIX"
+# Not cp -a: that copies the tarball's owner and modes onto system folders.
+# Unlinking first also lets us replace a running binary or this script.
+umask 022
 mkdir -p "$PREFIX"
-cp -a "$stage/usr/." "$PREFIX/"
+cp -Rf --remove-destination "$stage/usr/." "$PREFIX/"
 chmod 0755 "$PREFIX/bin/audiohawk" "$PREFIX/bin/audiohawk-gtk" 2>/dev/null || true
 
 if command -v update-desktop-database >/dev/null 2>&1; then
