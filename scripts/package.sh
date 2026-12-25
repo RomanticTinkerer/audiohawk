@@ -68,13 +68,20 @@ mkdir -p "$DEB_STAGE"
 cp -a "$STAGE/." "$DEB_STAGE/"
 write_maintainer_scripts "$DEB_STAGE/DEBIAN"
 SIZE_KB="$(du -sk "$DEB_STAGE" | awk '{print $1}')"
+# Library dependencies, with minimum versions, read from the binaries.
+# dpkg-shlibdeps only runs next to a debian/control, so give it an empty one.
+# PipeWire ships no symbols file, so its "minimum" is just our build machine's
+# version, epoch and all. Drop it and accept either package name.
+mkdir -p "$WORK/shlibs/debian"
+touch "$WORK/shlibs/debian/control"
+DEPENDS="$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$STAGE/usr/bin/audiohawk" "$STAGE/usr/bin/audiohawk-gtk" | sed -n '/^shlibs:Depends=/{s///;s/libpipewire-0\.3-0[^,]*/libpipewire-0.3-0 | libpipewire-0.3-0t64/;p}')"
 cat > "$DEB_STAGE/DEBIAN/control" <<EOF
 Package: audiohawk
 Version: ${VERSION}
 Section: sound
 Priority: optional
 Architecture: ${DEB_ARCH}
-Depends: libpipewire-0.3-0 | libpipewire-0.3-0t64, libgtk-4-1, libadwaita-1-0, libglib2.0-0 | libglib2.0-0t64
+Depends: ${DEPENDS}
 Recommends: curl, pkexec | policykit-1
 Maintainer: Animesh Singh <253191443+RomanticTinkerer@users.noreply.github.com>
 Installed-Size: ${SIZE_KB}
@@ -98,6 +105,10 @@ if [[ ! -x "$TOOLS/nfpm" ]]; then
   chmod 0755 "$TOOLS/nfpm"
 fi
 write_maintainer_scripts "$WORK/rpm-scripts"
+# nfpm can't detect dependencies, so list the glibc versions the way rpmbuild does.
+GLIBC_DEPENDS="$(objdump -p "$STAGE/usr/bin/audiohawk" "$STAGE/usr/bin/audiohawk-gtk" |
+  awk '/required from/ {lib=$3; sub(":", "", lib)} $NF ~ /^GLIBC_[0-9]/ {print "      - " lib "(" $NF ")(64bit)"}' |
+  sort -u)"
 cat > "$WORK/nfpm.yaml" <<EOF
 name: audiohawk
 arch: ${RPM_ARCH}
@@ -126,6 +137,7 @@ overrides:
       - pipewire-libs
       - gtk4
       - libadwaita
+${GLIBC_DEPENDS}
 EOF
 RPM="$OUT/audiohawk-${VERSION}-1.${RPM_ARCH}.rpm"
 "$TOOLS/nfpm" package --packager rpm --config "$WORK/nfpm.yaml" --target "$RPM"

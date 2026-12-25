@@ -21,6 +21,13 @@ DESTDIR="$STAGE" cmake --install "$BUILD/cmake"
 # Debian package metadata
 mkdir -p "$STAGE/DEBIAN"
 SIZE_KB="$(du -sk "$STAGE" | awk '{print $1}')"
+# Library dependencies, with minimum versions, read from the binaries.
+# dpkg-shlibdeps only runs next to a debian/control, so give it an empty one.
+# PipeWire ships no symbols file, so its "minimum" is just our build machine's
+# version, epoch and all. Drop it and accept either package name.
+mkdir -p "$BUILD/shlibs/debian"
+touch "$BUILD/shlibs/debian/control"
+DEPENDS="$(cd "$BUILD/shlibs" && dpkg-shlibdeps -O "$STAGE/usr/bin/audiohawk" "$STAGE/usr/bin/audiohawk-gtk" | sed -n '/^shlibs:Depends=/{s///;s/libpipewire-0\.3-0[^,]*/libpipewire-0.3-0 | libpipewire-0.3-0t64/;p}')"
 
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: audiohawk
@@ -28,7 +35,7 @@ Version: ${VERSION}
 Section: sound
 Priority: optional
 Architecture: ${ARCH}
-Depends: libpipewire-0.3-0 | libpipewire-0.3-0t64, libgtk-4-1, libadwaita-1-0, libglib2.0-0 | libglib2.0-0t64
+Depends: ${DEPENDS}
 Recommends: curl, pkexec | policykit-1
 Maintainer: Animesh Singh <253191443+RomanticTinkerer@users.noreply.github.com>
 Installed-Size: ${SIZE_KB}
