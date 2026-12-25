@@ -309,9 +309,9 @@ static void quit_app(Shell *shell)
         g_application_quit(G_APPLICATION(shell->app));
 }
 
-/* Logout and shutdown send SIGTERM: quit cleanly so Smart Boost hands the
- * speaker volume back. */
-static gboolean on_sigterm(gpointer user_data)
+/* SIGTERM (logout), SIGINT (Ctrl+C), SIGHUP (terminal closed): quit cleanly so
+ * Smart Boost hands the speaker volume back. */
+static gboolean on_quit_signal(gpointer user_data)
 {
     quit_app(user_data);
     return G_SOURCE_REMOVE;
@@ -450,6 +450,11 @@ static void on_startup(GApplication *app, gpointer user_data)
      * is the primary for a moment, and a core started here would be left behind. */
     if (quit_flag)
         return;
+    g_unix_signal_add(SIGTERM, on_quit_signal, shell);
+    g_unix_signal_add(SIGINT, on_quit_signal, shell);
+    struct sigaction hup;
+    if (sigaction(SIGHUP, NULL, &hup) == 0 && hup.sa_handler != SIG_IGN) /* keep nohup working */
+        g_unix_signal_add(SIGHUP, on_quit_signal, shell);
     if (ah_core_init(shell->core) != 0) {
         g_printerr("AudioHawk: failed to initialize core\n");
         shell->core_failed = TRUE;
@@ -490,7 +495,6 @@ static void on_activate(GtkApplication *app, gpointer user_data)
 
     if (!shell->tray)
         shell->tray = ah_tray_create(app, tray_show, tray_quit, tray_reset, shell);
-    g_unix_signal_add(SIGTERM, on_sigterm, shell);
 
     AdwToastOverlay *toasts = ADW_TOAST_OVERLAY(adw_toast_overlay_new());
     shell->toasts = toasts;
