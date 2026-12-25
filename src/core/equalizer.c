@@ -300,15 +300,15 @@ int ah_eq_state_load(AhEqualizerState *st)
         else if (strncmp(key, "custom10_", 9) == 0) {
             int i = atoi(key + 9);
             if (i >= 0 && i < 10)
-                st->custom_10[i] = strtof(val, NULL);
+                st->custom_10[i] = clampf(strtof(val, NULL), -12.f, 12.f);
         } else if (strncmp(key, "custom15_", 9) == 0) {
             int i = atoi(key + 9);
             if (i >= 0 && i < 15)
-                st->custom_15[i] = strtof(val, NULL);
+                st->custom_15[i] = clampf(strtof(val, NULL), -12.f, 12.f);
         } else if (strncmp(key, "custom20_", 9) == 0) {
             int i = atoi(key + 9);
             if (i >= 0 && i < 20)
-                st->custom_20[i] = strtof(val, NULL);
+                st->custom_20[i] = clampf(strtof(val, NULL), -12.f, 12.f);
         }
     }
     fclose(f);

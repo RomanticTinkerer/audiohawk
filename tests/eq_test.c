@@ -73,6 +73,17 @@ int main(void)
     CHECK(ah_eq_state_load(&st) == 0);
     CHECK(st.bands[0].gain_db == 0.f);
 
+    /* Bad values are fixed on load, so they never get written back. */
+    f = fopen(path, "w");
+    CHECK(f);
+    fputs("custom10_0=nan\ncustom10_1=99\ncustom15_14=-inf\ncustom20_19=-40\n", f);
+    fclose(f);
+    CHECK(ah_eq_state_load(&st) == 0);
+    CHECK(st.custom_10[0] == 0.f);
+    CHECK(st.custom_10[1] == 12.f);
+    CHECK(st.custom_15[14] == -12.f);
+    CHECK(st.custom_20[19] == -12.f);
+
     /* No graphic preset cuts the air band. Profiles may (Sleep, Study). */
     static const AhBandCount counts[] = { AH_BANDS_10, AH_BANDS_15, AH_BANDS_20 };
     for (int c = 0; c < 3; ++c) {
