@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.6.0 - 2026-12-25
+
+Mostly fixes, from a bug hunt across the whole app. Music now builds on your speakers' own sound, and Centre Punch lands where laptop speakers can play it.
+
+### Changed
+- Music keeps your speakers' own sound and adds punch and width on top. It used to come out quieter, narrower and thinner than the speakers on their own. It now runs a flat EQ with only Stereo Image and Centre Punch
+- Centre Punch shapes the upper bass around 265 Hz. It used to work below 150 Hz, which laptop speakers barely play, so the extra punch never reached you. In Music and Mood it also stopped ducking the rest of the mix and trimming the tail of each hit
+- Smart Boost also gives back the volume the EQ takes for headroom, so turning AudioHawk on doesn't make things quieter, and 200% is exactly twice the level of 100%
+- Stereo Image keeps the bass under its Mono Bass setting in mono, as the setting says, and doesn't add extra width just above it anymore
+- The output soft clip starts 1 dB under the ceiling instead of 4 dB, so only peaks within 1 dB of full scale get rounded off
+- Notifications and other system sounds go through AudioHawk, so they don't play louder while Smart Boost has raised the speakers
+- Picking a profile keeps your Volume Boost
+- Switching an Advanced effect on or off, or jumping one of its sliders, fades over 10 ms instead of clicking
+- A fresh install or a reset applies the selected profile's effects, not just its name
+- The packages list the library versions they need, so apt and dnf refuse to install them where they can't run. This build needs glibc 2.43 and libadwaita 1.7 or newer
+
+### Fixed
+- Smart Boost could leave the speakers louder than you set them after plugging headphones in and out, after a WirePlumber restart, or when AudioHawk was stopped with Ctrl+C or by closing its terminal. It now writes down what it raised for each output before it touches the speakers, and undoes it when you quit or turn it off, or at the next start after a crash
+- Turning AudioHawk on no longer makes sounds that still play straight to the speakers jump in volume
+- Opening AudioHawk a second time doesn't start a second engine that could undo Smart Boost, and `--quit` doesn't start one either
+- A failed or interrupted save, for example on a full disk, could empty a settings file. Every save now writes a new file and swaps it in
+- Changing the profile or the intelligent mode keeps your Custom EQ curve
+- Sleep and Study keep their treble cut again
+- A broken value in a settings file, such as `nan`, can't silence the output anymore, and one bad sample from an app no longer breaks the sound until a restart
+- Turning an effect back on, or leaving A/B, no longer replays old audio, and Gain Match starts again from 0 dB
+- Turning per-app chains back on keeps each app's own chain
+- Routing comes back by itself after WirePlumber restarts, and a virtual sink's own stream is never routed back into AudioHawk
+- Pressing Reset while the Manage dialog was open could crash the app
+- Negative pitch values were saved one step off, and -15 couldn't be reached
+- On AppImage, a failed update download counted as a success and restarted the app, and autostart pointed at a temporary folder that's gone after a reboot
+- The tarball installer loosened system folder permissions and couldn't update while AudioHawk was running
+- Icon temp files are cleaned up on quit
+- Sliders and the menu button have screen reader labels
+- A few memory leaks, a race between the settings and the audio thread, and loose folder permissions in the rpm
+
 ## 0.5.6 - 2026-12-08
 
 More power for the centre. Kicks and snares lost most of their punch on the way out, so this release fixes the output stage and rebuilds Centre Punch.
