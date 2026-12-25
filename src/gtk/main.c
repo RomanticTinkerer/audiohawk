@@ -574,8 +574,12 @@ int main(int argc, char **argv)
     if (quit_flag) {
         GError *err = NULL;
         if (g_application_register(G_APPLICATION(app), NULL, &err)) {
-            if (g_application_get_is_remote(G_APPLICATION(app)))
+            if (g_application_get_is_remote(G_APPLICATION(app))) {
                 g_action_group_activate_action(G_ACTION_GROUP(app), "quit", NULL);
+                /* The call is queued; don't exit before it's on the bus. */
+                g_dbus_connection_flush_sync(
+                    g_application_get_dbus_connection(G_APPLICATION(app)), NULL, NULL);
+            }
         } else {
             g_clear_error(&err);
         }
