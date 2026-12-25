@@ -157,6 +157,11 @@ download_tool \
 download_tool \
   "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/3b67a1d1c1b0c8268f57f2bce40fe2d33d409cea/linuxdeploy-plugin-gtk.sh" \
   "$TOOLS/linuxdeploy-plugin-gtk.sh"
+# appimagetool's own download of the runtime can fail where curl works.
+download_tool \
+  "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64" \
+  "$TOOLS/runtime-x86_64"
+export LDAI_RUNTIME_FILE="$TOOLS/runtime-x86_64"
 
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR"
