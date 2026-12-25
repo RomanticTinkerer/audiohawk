@@ -78,6 +78,9 @@ find_package(Threads REQUIRED)
 
 option(AUDIOHAWK_BUILD_GTK "Build GTK4/libadwaita UI" ON)
 
+# Keep the build machine's path out of the binaries (__FILE__, debug info).
+add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=")
+
 add_library(audiohawk_core STATIC
     src/core/dsp.c
     src/core/profiles.c
@@ -135,9 +138,7 @@ if(AUDIOHAWK_BUILD_GTK)
             ${ADWAITA_CFLAGS_OTHER}
             -Wall -Wextra
         )
-        # Dev + install data roots so icons/CSS resolve even when CWD ≠ repo.
         target_compile_definitions(audiohawk-gtk PRIVATE
-            "AUDIOHAWK_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\""
             "AUDIOHAWK_VERSION=\"${AUDIOHAWK_RELEASE}\""
         )
         # Convenience for running from the build/ directory.

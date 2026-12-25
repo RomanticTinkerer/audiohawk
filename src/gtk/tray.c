@@ -318,6 +318,9 @@ static gchar *resolve_tray_svg(void)
     if (exe) {
         char *dir = g_path_get_dirname(exe);
         gboolean ok =
+            /* build/data/icons links to the source tree (see CMakeLists.txt). */
+            try_svg(path, sizeof(path),
+                    "%s/data/icons/hicolor/scalable/apps/audiohawk.svg", dir) ||
             try_svg(path, sizeof(path),
                     "%s/../data/icons/hicolor/scalable/apps/audiohawk.svg", dir) ||
             try_svg(path, sizeof(path), "%s/../data/appicon/audiohawk-tray.svg", dir) ||
