@@ -1047,6 +1047,12 @@ static void on_filter_state_changed(void *data, enum pw_filter_state old,
         pw_thread_loop_signal(eq->loop, false);
 }
 
+/* One NaN or inf from an app would stay in the filter memories for good. */
+static inline float finite_or_zero(float x)
+{
+    return isfinite(x) ? x : 0.f;
+}
+
 static void on_filter_process(void *data, struct spa_io_position *position)
 {
     AhPipewireEq *eq = data;
@@ -1079,8 +1085,8 @@ static void on_filter_process(void *data, struct spa_io_position *position)
 
     for (uint32_t i = 0; i < n_samples; ++i) {
         eq->pre_g = glide(eq->pre_g, b->pre_gain, b->k_s);
-        double l = (in_l ? in_l[i] : 0.f) * eq->pre_g;
-        double r = (in_r ? in_r[i] : 0.f) * eq->pre_g;
+        double l = finite_or_zero(in_l ? in_l[i] : 0.f) * eq->pre_g;
+        double r = finite_or_zero(in_r ? in_r[i] : 0.f) * eq->pre_g;
 
         for (int k = 0; k < b->n_chain; ++k) {
             l = ah_bq_run(&b->chain[k], &eq->mem[0][k], l);
