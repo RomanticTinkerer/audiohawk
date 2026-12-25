@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${AUDIOHAWK_VERSION:-0.3.5b}"
+VERSION="${AUDIOHAWK_VERSION:-$(sed -n 's/^set(AUDIOHAWK_RELEASE \(.*\))$/\1/p' "$ROOT/CMakeLists.txt")}"
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
 BUILD="$ROOT/build-deb"
 STAGE="$BUILD/stage"
