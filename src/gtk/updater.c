@@ -10,8 +10,10 @@
 #define AH_REPO "RomanticTinkerer/audiohawk"
 #define AH_LATEST_API "https://api.github.com/repos/" AH_REPO "/releases/latest"
 /* install.sh picks the .deb, .rpm, AppImage, or tarball for this system. */
+/* Not "curl | sh": that exits 0 when the download fails. */
 #define AH_INSTALL_CMD \
-    "curl -fsSL https://github.com/" AH_REPO "/releases/latest/download/install.sh | sh"
+    "s=$(curl -fsSL https://github.com/" AH_REPO "/releases/latest/download/install.sh)" \
+    " && printf '%s\\n' \"$s\" | sh"
 /* Shipped by the .deb/.rpm with a polkit rule that skips the password prompt. */
 #define AH_HELPER "/usr/lib/audiohawk/audiohawk-update"
 #define AH_RETRY_SECONDS 60
