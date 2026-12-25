@@ -61,7 +61,7 @@ int ah_app_profiles_save(const AhAppProfileStore *store)
     char path[640];
     snprintf(path, sizeof(path), "%s/app_profiles.conf", ah_config_dir());
 
-    FILE *f = fopen(path, "w");
+    FILE *f = ah_save_open(path);
     if (!f)
         return -1;
 
@@ -70,8 +70,7 @@ int ah_app_profiles_save(const AhAppProfileStore *store)
         const AhAppProfile *e = &store->entries[i];
         fprintf(f, "%s|%d|%d\n", e->app_name, (int)e->profile, e->enabled ? 1 : 0);
     }
-    fclose(f);
-    return 0;
+    return ah_save_close(f, path);
 }
 
 const AhAppProfile *ah_app_profiles_find(const AhAppProfileStore *store,

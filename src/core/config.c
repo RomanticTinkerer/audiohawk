@@ -4,6 +4,7 @@
 #include "audiohawk/config.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,35 @@ const char *ah_config_dir(void)
     }
     ensure_dir(g_config_dir);
     return g_config_dir;
+}
+
+/* A symlinked config (dotfile managers) is written through, not replaced. */
+static void save_paths(const char *path, char target[PATH_MAX], char tmp[PATH_MAX + 4])
+{
+    if (!realpath(path, target))
+        snprintf(target, PATH_MAX, "%s", path);
+    snprintf(tmp, PATH_MAX + 4, "%s.tmp", target);
+}
+
+FILE *ah_save_open(const char *path)
+{
+    char target[PATH_MAX], tmp[PATH_MAX + 4];
+    save_paths(path, target, tmp);
+    return fopen(tmp, "w");
+}
+
+/* ponytail: no fsync, sliders save on every step and ext4/btrfs flush on
+ * rename-over. Add it once saves are debounced. */
+int ah_save_close(FILE *f, const char *path)
+{
+    char target[PATH_MAX], tmp[PATH_MAX + 4];
+    save_paths(path, target, tmp);
+    bool bad = fflush(f) != 0 || ferror(f);
+    bad = fclose(f) != 0 || bad;
+    if (!bad && rename(tmp, target) == 0)
+        return 0;
+    unlink(tmp);
+    return -1;
 }
 
 void ah_settings_defaults(AhSettings *s)
@@ -126,7 +156,7 @@ int ah_settings_save(const AhSettings *s)
     char path[640];
     snprintf(path, sizeof(path), "%s/settings.conf", ah_config_dir());
 
-    FILE *f = fopen(path, "w");
+    FILE *f = ah_save_open(path);
     if (!f)
         return -1;
 
@@ -137,8 +167,7 @@ int ah_settings_save(const AhSettings *s)
     fprintf(f, "auto_switch_profiles=%s\n", s->auto_switch_profiles ? "true" : "false");
     fprintf(f, "per_device_memory=%s\n", s->per_device_memory ? "true" : "false");
     fprintf(f, "start_on_startup=%s\n", s->start_on_startup ? "true" : "false");
-    fclose(f);
-    return 0;
+    return ah_save_close(f, path);
 }
 
 /* ---------- XDG autostart ---------- */
@@ -246,7 +275,7 @@ int ah_autostart_set(bool enabled)
     char exec_path[4200];
     resolve_launcher_exec(exec_path, sizeof(exec_path));
 
-    FILE *f = fopen(path, "w");
+    FILE *f = ah_save_open(path);
     if (!f)
         return -1;
 
@@ -264,6 +293,5 @@ int ah_autostart_set(bool enabled)
             "StartupNotify=false\n"
             "Hidden=false\n",
             exec_path);
-    fclose(f);
-    return 0;
+    return ah_save_close(f, path);
 }

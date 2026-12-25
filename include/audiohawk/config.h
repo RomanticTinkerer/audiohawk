@@ -3,6 +3,7 @@
 
 #include "audiohawk/profiles.h"
 #include <stdbool.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +25,11 @@ int ah_settings_load(AhSettings *s);
 int ah_settings_save(const AhSettings *s);
 
 const char *ah_config_dir(void);
+
+/* Crash-safe saves: write to the returned temp file, then ah_save_close() swaps
+ * it in. A failed write returns -1 and leaves the old file as it was. */
+FILE *ah_save_open(const char *path);
+int ah_save_close(FILE *f, const char *path);
 
 /* XDG autostart (~/.config/autostart/audiohawk.desktop). */
 bool ah_autostart_is_installed(void);
