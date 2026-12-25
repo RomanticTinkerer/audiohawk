@@ -90,7 +90,7 @@ static void menu_method(GDBusConnection *conn, const gchar *sender,
     if (strcmp(method, "Event") == 0) {
         gint32 id = 0;
         const gchar *event_id = NULL;
-        g_variant_get(params, "(isvu)", &id, &event_id, NULL, NULL);
+        g_variant_get(params, "(i&svu)", &id, &event_id, NULL, NULL);
         if (event_id && strcmp(event_id, "clicked") == 0) {
             if (id == 1 && tray->on_show)
                 tray->on_show(tray->user_data);
