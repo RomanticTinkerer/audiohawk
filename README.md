@@ -45,11 +45,12 @@ You can also use Intelligent Equalizer modes to further adjust your selected pro
 - PipeWire
 - CMake 3.20 or newer
 - GCC or Clang with C11 support
+- pkg-config and the PipeWire development files
 
 For the graphical interface:
 
-- GTK4
-- libadwaita
+- GTK 4.10 or newer
+- libadwaita 1.5 or newer
 
 ### Install
 
@@ -72,7 +73,19 @@ You can also download packages directly from [GitHub Releases](https://github.co
 
 ### Build from Source
 
-Install the required development dependencies, then run:
+Install the development packages. On Debian or Ubuntu:
+
+```bash
+sudo apt install cmake gcc make pkg-config libpipewire-0.3-dev libgtk-4-dev libadwaita-1-dev
+```
+
+On Fedora:
+
+```bash
+sudo dnf install cmake gcc make pkgconf-pkg-config pipewire-devel gtk4-devel libadwaita-devel
+```
+
+Then build:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
