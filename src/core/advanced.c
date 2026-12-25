@@ -57,6 +57,7 @@ typedef struct {
     AhReverbCfg room, hall;
     float ir[AH_ADV_IR]; /* time-reversed, direct sound excluded */
     int ir_n;
+    unsigned gen; /* moves when the user's settings change */
 } AhAdvBank;
 
 /* Every effect owns its filter memory and envelopes, so two effects that are
@@ -93,6 +94,12 @@ struct AhAdvancedEngine {
     AhLimiter lim;
     float gm_g;
     bool was_on[AH_ADV_SLOTS]; /* switches as of the last block */
+    bool was_ab;
+    /* A change of settings fades from the last sample played, so it can't click. */
+    bool ran, late;
+    unsigned gen;
+    int fade;
+    float last[2], from[2], ref[2];
     uint32_t rng;
     float spec_e[AH_ADV_SPEC];
     AhBqZ spec_z[AH_ADV_SPEC];
@@ -2229,13 +2236,12 @@ void ah_advanced_reset(AhAdvancedEngine *eng)
     eng->gm_g = 1.f;
     eng->peak = 0.f;
     eng->clip_hold = 0.f;
+    eng->ran = false;
+    eng->fade = 0;
 }
 
-/* What an effect held when it was switched off is old audio by the time it
- * comes back, so it starts over. */
-static void clear_slot(AhAdvancedEngine *e, int slot)
+static void clear_lines(AhAdvancedEngine *e, int slot)
 {
-    memset(&e->mem[slot], 0, sizeof(e->mem[slot]));
     switch (slot) {
     case AH_ADV_SPATIAL3D: memset(&e->spatial, 0, sizeof(e->spatial)); break;
     case AH_ADV_ROOM: memset(&e->room, 0, sizeof(e->room)); break;
@@ -2250,6 +2256,31 @@ static void clear_slot(AhAdvancedEngine *e, int slot)
     }
 }
 
+/* What an effect held when it was switched off is old audio by the time it
+ * comes back, so it starts over. */
+static void clear_slot(AhAdvancedEngine *e, int slot)
+{
+    memset(&e->mem[slot], 0, sizeof(e->mem[slot]));
+    clear_lines(e, slot);
+}
+
+/* Runs on the finished block. An effect that starts from empty (delay lines,
+ * filters, envelopes) can jump again a moment later, so then the new sound is
+ * faded in, not just the step faded out. */
+static void fade_swap(AhAdvancedEngine *e, float *left, float *right, uint32_t n)
+{
+    const int len = (int)(e->rate / 100); /* 10 ms */
+    for (uint32_t i = 0; i < n && e->fade > 0; ++i, --e->fade) {
+        const float t = fminf((float)e->fade / (float)len, 1.f);
+        const float a = t * t * (3.f - 2.f * t);
+        left[i] += a * (e->from[0] - (e->late ? left[i] : e->ref[0]));
+        right[i] += a * (e->from[1] - (e->late ? right[i] : e->ref[1]));
+    }
+    e->last[0] = left[n - 1];
+    e->last[1] = right[n - 1];
+    e->ran = true;
+}
+
 void ah_advanced_apply(AhAdvancedEngine *eng, const AhAdvancedState *s, uint32_t rate)
 {
     if (!eng || !s)
@@ -2257,7 +2288,12 @@ void ah_advanced_apply(AhAdvancedEngine *eng, const AhAdvancedState *s, uint32_t
     const int wi = ah_ui_slot(&eng->idx, &eng->busy);
     AhAdvancedState tmp = *s;
     ah_advanced_clamp(&tmp);
-    design_bank(&eng->banks[wi], &tmp, rate ? rate : 48000);
+    AhAdvBank *b = &eng->banks[wi];
+    const AhAdvBank *cur = &eng->banks[1 - wi];
+    design_bank(b, &tmp, rate ? rate : 48000);
+    b->gen = cur->gen +
+             (b->ab != cur->ab || b->gain_match != cur->gain_match || b->order != cur->order ||
+              memcmp(b->on, cur->on, sizeof(b->on)) != 0 || memcmp(b->p, cur->p, sizeof(b->p)) != 0);
     atomic_store(&eng->idx, wi);
 }
 
@@ -2274,12 +2310,22 @@ void ah_advanced_process_block(AhAdvancedEngine *eng, float *left, float *right,
         ah_advanced_reset(eng);
     }
 
+    /* A/B bypass keeps filters and envelopes, so adaptive gains don't relearn on
+     * each flip. Delay lines and the limiter still hold audio from before it. */
+    const bool back = eng->was_ab && !b->ab;
+    eng->was_ab = b->ab;
+    bool late = false;
     for (int slot = 0; slot < AH_ADV_SLOTS; ++slot) {
-        /* A/B bypass keeps state, so adaptive gains don't relearn on each flip. */
-        if (b->on[slot] && !eng->was_on[slot])
+        const bool fresh = b->on[slot] && !eng->was_on[slot];
+        if (fresh)
             clear_slot(eng, slot);
+        else if (back && b->on[slot])
+            clear_lines(eng, slot);
+        late |= b->on[slot] && (fresh || back) && !b->ab;
         eng->was_on[slot] = b->on[slot];
     }
+    const bool swapped = b->gen != eng->gen && eng->ran;
+    eng->gen = b->gen;
     if (!b->gain_match || b->ab)
         eng->gm_g = 1.f;
 
@@ -2340,6 +2386,15 @@ void ah_advanced_process_block(AhAdvancedEngine *eng, float *left, float *right,
         }
     }
     ah_rt_release(&eng->busy);
+
+    if (swapped) {
+        eng->fade = (int)(eng->rate / 100);
+        eng->late = late;
+        memcpy(eng->from, eng->last, sizeof(eng->from));
+        eng->ref[0] = left[0];
+        eng->ref[1] = right[0];
+    }
+    fade_swap(eng, left, right, n);
 
     memcpy(eng->spec_e, spec, sizeof(spec));
     if (peak > 0.99f)

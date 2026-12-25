@@ -449,6 +449,9 @@ int main(int argc, char **argv)
         float *fl = calloc((size_t)n, sizeof(float));
         float *fr = calloc((size_t)n, sizeof(float));
         CHECK(fl && fr);
+        /* Same switch from off, so both get the same fade-in. */
+        ah_advanced_apply(fresh, &off, 48000);
+        ah_advanced_process_block(fresh, fl, fr, (uint32_t)n, 48000);
         ah_advanced_apply(fresh, &on, 48000);
         ah_advanced_process_block(fresh, fl, fr, (uint32_t)n, 48000);
         float diff = 0.f;
@@ -487,8 +490,82 @@ int main(int argc, char **argv)
         for (int i = 0; i < n; ++i)
             l[i] = r[i] = 0.3f;
         ah_advanced_process_block(ge, l, r, (uint32_t)n, 48000);
-        CHECK(l[0] < 0.3f * 0.2512f * 1.4f); /* fixed: 1.0x, stale gain: 2.0x */
+        CHECK(l[600] < 0.3f * 0.2512f * 1.4f); /* past the fade; fixed: 1.0x, stale gain: 2.0x */
         ah_advanced_destroy(ge);
+    }
+
+    /* Changing settings while audio plays must not click: a 50 Hz tone moves
+     * 0.003 per sample, and the switch lands on its crest. */
+    {
+        static const struct {
+            int from, to, param;
+            float value;
+        } k[] = {
+            { AH_ADV_LIMITER, -1, 0, 6.f },   /* limiter off */
+            { AH_ADV_HIGHPASS, -1, 0, 80.f }, /* high-pass off */
+            { -1, AH_ADV_TAPE, 2, -96.f },    /* tape on */
+            { -1, AH_ADV_SPEC_GATE, 0, -40.f },
+            { AH_ADV_COMPRESSOR, AH_ADV_COMPRESSOR, 5, 24.f }, /* makeup jump */
+        };
+        for (size_t c = 0; c < sizeof(k) / sizeof(k[0]); ++c) {
+            AhAdvancedState cs;
+            ah_advanced_defaults(&cs);
+            if (k[c].from >= 0)
+                cs.on[k[c].from] = true;
+            if (k[c].to < 0)
+                cs.param[k[c].from][k[c].param] = k[c].value;
+            AhAdvancedEngine *ce = ah_advanced_create();
+            CHECK(ce);
+            ah_advanced_apply(ce, &cs, 48000);
+            float last = 0.f, worst = 0.f;
+            for (int b = 0, pos = 0; b < 12; ++b) {
+                const int len = b == 0 ? 240 : n; /* a quarter cycle: crest */
+                if (b == 6) {
+                    if (k[c].from >= 0 && k[c].from != k[c].to)
+                        cs.on[k[c].from] = false;
+                    if (k[c].to >= 0) {
+                        cs.on[k[c].to] = true;
+                        cs.param[k[c].to][k[c].param] = k[c].value;
+                    }
+                    ah_advanced_apply(ce, &cs, 48000);
+                }
+                for (int i = 0; i < len; ++i, ++pos)
+                    l[i] = r[i] = 0.5f * sinf(6.28318530718f * 50.f * (float)pos / 48000.f);
+                ah_advanced_process_block(ce, l, r, (uint32_t)len, 48000);
+                for (int i = 0; i < len; ++i) {
+                    if (b == 6)
+                        worst = fmaxf(worst, fabsf(l[i] - last));
+                    last = l[i];
+                }
+            }
+            if (worst > 0.08f) {
+                fprintf(stderr, "switch %zu steps %.3f\n", c, worst);
+                CHECK(false);
+            }
+            ah_advanced_destroy(ce);
+        }
+    }
+
+    /* Leaving A/B must not play what the delay lines held when it was entered. */
+    {
+        AhAdvancedState as;
+        ah_advanced_defaults(&as);
+        as.on[AH_ADV_ROOM] = true;
+        as.on[AH_ADV_LIMITER] = true;
+        AhAdvancedEngine *ae = ah_advanced_create();
+        CHECK(ae);
+        ah_advanced_apply(ae, &as, 48000);
+        tone(l, r, n, 48000, 440.f, 0.8f);
+        ah_advanced_process_block(ae, l, r, (uint32_t)n, 48000);
+        for (int k = 0; k < 2; ++k) {
+            as.ab_bypass = k == 0;
+            ah_advanced_apply(ae, &as, 48000);
+            memset(l, 0, sizeof(float) * (size_t)n);
+            memset(r, 0, sizeof(float) * (size_t)n);
+            ah_advanced_process_block(ae, l, r, (uint32_t)n, 48000);
+        }
+        CHECK(peak_of(l, r, n) < 1e-6f);
+        ah_advanced_destroy(ae);
     }
 
     ah_advanced_destroy(eng);
