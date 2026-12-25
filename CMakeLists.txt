@@ -67,6 +67,29 @@ if(BUILD_TESTING)
         target_compile_options(audiohawk_config_test PRIVATE -Wall -Wextra -Werror)
         add_test(NAME config COMMAND audiohawk_config_test)
     endif()
+    if(UNIX AND NOT AUDIOHAWK_DSP_TESTS_ONLY)
+        # pipewire_eq.c against a fake PipeWire: the test #includes it.
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(PIPEWIRE REQUIRED libpipewire-0.3)
+        find_package(Threads REQUIRED)
+        add_executable(audiohawk_pw_fake_test
+            tests/pw_fake_test.c
+            src/core/config.c
+            src/core/app_profiles.c
+            src/core/profiles.c
+            src/core/equalizer.c
+            src/core/effects.c
+            src/core/advanced.c
+            src/core/dsp.c
+            src/core/spatial.c
+            src/core/pitch.c)
+        target_include_directories(audiohawk_pw_fake_test PRIVATE include ${PIPEWIRE_INCLUDE_DIRS})
+        target_link_libraries(audiohawk_pw_fake_test PRIVATE ${PIPEWIRE_LIBRARIES} m Threads::Threads)
+        target_compile_options(audiohawk_pw_fake_test PRIVATE ${PIPEWIRE_CFLAGS_OTHER} -Wall -Wextra -Werror)
+        target_compile_definitions(audiohawk_pw_fake_test PRIVATE _DEFAULT_SOURCE)
+        add_test(NAME pw_fake COMMAND audiohawk_pw_fake_test)
+        set_tests_properties(pw_fake PROPERTIES TIMEOUT 60)
+    endif()
 endif()
 if(AUDIOHAWK_DSP_TESTS_ONLY)
     return()

@@ -44,6 +44,7 @@
 #define AH_MAX_LINKS 16
 #define AH_MAX_STREAMS 128
 #define AH_MAX_GRAPH_LINKS 512
+#define AH_MAX_OWED 16
 
 /* Fixed slots after the EQ bands: bass HP, shelf, punch, cut, mid, treble. */
 #define AH_TONE_SLOTS 6
@@ -112,6 +113,17 @@ typedef struct {
     uint32_t out_node;
     uint32_t in_node;
 } AhGraphLink;
+
+/* A Smart Boost raise the speakers may still hold, one per device route. It
+ * stays, in memory and in the hw_boost file, until the server has taken the
+ * volume back down. */
+typedef struct {
+    float part;    /* share they were raised by (<= 1 = free slot) */
+    float prev;    /* share before the change in flight */
+    float base;    /* the user's own volume, loudest channel (0 = unknown) */
+    int seq;       /* restore sent; forget once the server answers this sync */
+    char key[192]; /* device.name/route ("" = any, from an old hw_boost file) */
+} AhOwed;
 
 struct AhPipewireEq {
     bool enabled;      /* graph currently armed */
@@ -186,7 +198,9 @@ struct AhPipewireEq {
     _Atomic float hw_pending;
     double hw_wait_since;
     float hw_boost_target;
-    float hw_undo_pending;
+    char hw_dev_name[128];
+    char hw_key[192]; /* of the route the speakers are on now */
+    AhOwed owed[AH_MAX_OWED];
 
     /* Double-buffered coeffs; dsp_lock serializes writers, busy guards the RT read. */
     AhDspBank banks[2];
@@ -231,10 +245,124 @@ static void set_err(AhPipewireEq *eq, const char *msg)
     snprintf(eq->last_error, sizeof(eq->last_error), "%s", msg ? msg : "unknown");
 }
 
+/* ---------- Smart Boost undo ledger ---------- */
+
+static bool owes(const AhPipewireEq *eq)
+{
+    for (int i = 0; i < AH_MAX_OWED; ++i) {
+        if (eq->owed[i].part > 1.f)
+            return true;
+    }
+    return false;
+}
+
+static void owed_path(char *path, size_t n)
+{
+    snprintf(path, n, "%s/hw_boost", ah_config_dir());
+}
+
+static bool owed_save(const AhPipewireEq *eq)
+{
+    char path[640];
+    owed_path(path, sizeof(path));
+    if (!owes(eq))
+        return unlink(path) == 0 || errno == ENOENT;
+    FILE *f = ah_save_open(path);
+    if (!f)
+        return false;
+    for (int i = 0; i < AH_MAX_OWED; ++i) {
+        const AhOwed *o = &eq->owed[i];
+        if (o->part > 1.f)
+            fprintf(f, "%.9g %.9g %.9g %s\n", o->part, o->prev, o->base, o->key);
+    }
+    return ah_save_close(f, path) == 0;
+}
+
+/* Old files hold the share alone: base 0 and no key. */
+static void owed_load(AhPipewireEq *eq)
+{
+    char path[640], line[320];
+    owed_path(path, sizeof(path));
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;
+    int n = 0;
+    while (n < AH_MAX_OWED && fgets(line, sizeof(line), f)) {
+        AhOwed o = {0};
+        /* The key is the rest of the line: UCM route names have spaces. */
+        const int got = sscanf(line, "%f %f %f %191[^\n]", &o.part, &o.prev, &o.base, o.key);
+        if (got == 1)
+            o.prev = o.part;
+        else if (got < 3)
+            continue;
+        if (o.part > 1.f && o.part <= 2.f && o.prev >= 1.f && o.prev <= 2.f &&
+            o.base >= 0.f && o.base <= 10.f)
+            eq->owed[n++] = o;
+    }
+    fclose(f);
+}
+
+static AhOwed *find_owed(AhPipewireEq *eq, const char *key)
+{
+    AhOwed *any = NULL;
+    for (int i = 0; i < AH_MAX_OWED; ++i) {
+        AhOwed *o = &eq->owed[i];
+        if (o->part <= 1.f)
+            continue;
+        if (strcmp(o->key, key) == 0)
+            return o;
+        if (!o->key[0])
+            any = o;
+    }
+    return any;
+}
+
+/* Writes down what the current route is raised by; part <= 1 forgets it.
+ * False when that could not be put on disk. */
+static bool owe(AhPipewireEq *eq, float part, float prev, float base)
+{
+    AhOwed *o = find_owed(eq, eq->hw_key);
+    for (int i = 0; !o && part > 1.f && i < AH_MAX_OWED; ++i) {
+        if (eq->owed[i].part <= 1.f)
+            o = &eq->owed[i];
+    }
+    if (!o)
+        return part <= 1.f;
+    *o = (AhOwed){ .part = part, .prev = prev > 1.f ? prev : 1.f, .base = base };
+    snprintf(o->key, sizeof(o->key), "%s", eq->hw_key);
+    return owed_save(eq);
+}
+
+static bool vol_near(float a, float b)
+{
+    return fabsf(a - b) <= 0.002f * b + 1e-6f;
+}
+
+/* Which of the volumes we may have left there do the speakers hold? Anything
+ * else is the user's own change on top of the raise. */
+static float owed_share(const AhOwed *o, float vol)
+{
+    if (vol_near(vol, o->base))
+        return 1.f;
+    if (vol_near(vol, o->base * o->prev))
+        return o->prev;
+    return o->part;
+}
+
 static void on_core_done(void *data, uint32_t id, int seq)
 {
     AhPipewireEq *eq = data;
     (void)id;
+    /* The server has the restore now, so that raise is paid back. */
+    bool paid = false;
+    for (int i = 0; i < AH_MAX_OWED; ++i) {
+        if (eq->owed[i].seq && eq->owed[i].seq == seq) {
+            eq->owed[i] = (AhOwed){0};
+            paid = true;
+        }
+    }
+    if (paid)
+        owed_save(eq);
     if ((int)seq == eq->sync_seq)
         pw_thread_loop_signal(eq->loop, false);
 }
@@ -463,7 +591,6 @@ static void remove_ports_for_node(AhPipewireEq *eq, uint32_t node_id)
 static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync);
 static float hw_boost_want(const AhPipewireEq *eq);
 static void destroy_hw_proxy(AhPipewireEq *eq);
-static void hw_boost_file_save(float hw_part);
 static void dlog(const char *fmt, ...);
 static void refresh_waiting_stream_routes(AhPipewireEq *eq);
 static void destroy_stream_inspect(AhPipewireEq *eq, uint32_t id);
@@ -497,12 +624,9 @@ static void remove_node(AhPipewireEq *eq, uint32_t id)
         eq->hardware_sink_id = 0;
     if ((eq->hw_node_id && eq->hw_node_id == id) ||
         (eq->hw_dev_id && eq->hw_dev_id == id)) {
-        /* Sink or device vanished; drop proxy so it won't undo onto another sink. */
+        /* Sink or device vanished; drop proxy so it won't undo onto another sink.
+         * What it owes is kept for when the route comes back. */
         destroy_hw_proxy(eq);
-        atomic_store(&eq->hw_part, 1.f);
-        eq->hw_boost_target = 1.f;
-        hw_boost_file_save(1.f);
-        rebuild_dsp(eq);
     }
 }
 
@@ -1234,35 +1358,6 @@ static uint32_t resolve_hardware_sink(AhPipewireEq *eq)
     return best;
 }
 
-static float hw_boost_file_load(void)
-{
-    char path[640];
-    snprintf(path, sizeof(path), "%s/hw_boost", ah_config_dir());
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return 1.f;
-    float v = 1.f;
-    if (fscanf(f, "%f", &v) != 1 || !isfinite(v) || v < 1.f || v > 2.f)
-        v = 1.f;
-    fclose(f);
-    return v;
-}
-
-static void hw_boost_file_save(float hw_part)
-{
-    char path[640];
-    snprintf(path, sizeof(path), "%s/hw_boost", ah_config_dir());
-    if (hw_part <= 1.0001f) {
-        unlink(path);
-        return;
-    }
-    FILE *f = fopen(path, "w");
-    if (!f)
-        return;
-    fprintf(f, "%.6f\n", hw_part);
-    fclose(f);
-}
-
 static bool parse_props_volumes(const struct spa_pod *param,
                                 float *vols_out, uint32_t max_vols,
                                 uint32_t *n_vols_out, bool *mute_inout)
@@ -1431,24 +1526,45 @@ static void sync_hw_boost_locked(AhPipewireEq *eq, float want_b, bool can_sync)
             return;
     }
 
-    if (changed) {
-        if (set_hw_volumes(eq, new_vol, eq->hw_n_vols) < 0) {
-            drop_pending_raise(eq);
-            return;
-        }
-        for (uint32_t i = 0; i < eq->hw_n_vols; ++i)
-            eq->hw_vol[i] = new_vol[i];
-        if (can_sync)
-            core_sync(eq);
+    /* On disk before the speakers move, so a crash at any point can be undone.
+     * A restore keeps the old share until the server has it. */
+    const float share = new_part > 1.f ? new_part : cur_part;
+    const bool saved = share <= 1.f || owe(eq, share, cur_part, max_v);
+    if ((raising && !saved) ||
+        (changed && set_hw_volumes(eq, new_vol, eq->hw_n_vols) < 0)) {
+        if (share > 1.f)
+            owe(eq, cur_part, cur_part, max_v);
+        drop_pending_raise(eq);
+        return;
+    }
+    for (uint32_t i = 0; i < eq->hw_n_vols; ++i)
+        eq->hw_vol[i] = new_vol[i];
+    if (new_part <= 1.f && share > 1.f) {
+        AhOwed *o = find_owed(eq, eq->hw_key);
+        if (!changed)
+            owe(eq, 1.f, 1.f, 0.f);
+        else if (o)
+            o->seq = pw_core_sync(eq->core, PW_ID_CORE, 0);
     }
 
-    /* Lower hardware volume first, then raise digital gain. */
     atomic_store(&eq->hw_part, new_part);
     atomic_store(&eq->hw_pending, 0.f);
-    rebuild_dsp(eq);
-
     eq->hw_boost_target = want_b;
-    hw_boost_file_save(new_part);
+    /* core_sync drops the loop lock, so everything above is committed first. It
+     * also puts the hardware down before the digital gain goes up. */
+    if (changed && can_sync)
+        core_sync(eq);
+    rebuild_dsp(eq);
+}
+
+static void on_hw_info(void *data, const struct pw_device_info *info)
+{
+    AhPipewireEq *eq = data;
+    const char *name = info && info->props
+                           ? spa_dict_lookup(info->props, PW_KEY_DEVICE_NAME)
+                           : NULL;
+    if (name)
+        snprintf(eq->hw_dev_name, sizeof(eq->hw_dev_name), "%s", name);
 }
 
 static void on_hw_param(void *data, int seq, uint32_t id, uint32_t index,
@@ -1463,12 +1579,14 @@ static void on_hw_param(void *data, int seq, uint32_t id, uint32_t index,
 
     int32_t ridx = -1, rdev = -1;
     uint32_t dir = 0;
+    const char *route = NULL;
     const struct spa_pod *props = NULL;
     if (spa_pod_parse_object(param,
                              SPA_TYPE_OBJECT_ParamRoute, NULL,
                              SPA_PARAM_ROUTE_index, SPA_POD_Int(&ridx),
                              SPA_PARAM_ROUTE_direction, SPA_POD_Id(&dir),
                              SPA_PARAM_ROUTE_device, SPA_POD_Int(&rdev),
+                             SPA_PARAM_ROUTE_name, SPA_POD_OPT_String(&route),
                              SPA_PARAM_ROUTE_props, SPA_POD_OPT_Pod(&props)) < 0)
         return;
     if (dir != SPA_DIRECTION_OUTPUT || rdev != eq->hw_card_dev || !props)
@@ -1480,39 +1598,56 @@ static void on_hw_param(void *data, int seq, uint32_t id, uint32_t index,
         n_vols == 0)
         return;
 
-    const bool first = !eq->hw_vol_valid;
-    const bool route_changed = eq->hw_route_idx >= 0 && eq->hw_route_idx != ridx;
+    char key[sizeof(eq->hw_key)];
+    if (route && route[0])
+        snprintf(key, sizeof(key), "%s/%s", eq->hw_dev_name, route);
+    else
+        snprintf(key, sizeof(key), "%s/#%d", eq->hw_dev_name, ridx);
+
+    const bool fresh = !eq->hw_vol_valid || strcmp(key, eq->hw_key) != 0;
+    float max_v = 0.f;
     eq->hw_route_idx = ridx;
-    for (uint32_t i = 0; i < n_vols; ++i)
+    for (uint32_t i = 0; i < n_vols; ++i) {
         eq->hw_vol[i] = vols[i];
+        if (vols[i] > max_v)
+            max_v = vols[i];
+    }
     eq->hw_n_vols = n_vols;
     eq->hw_vol_valid = true;
+    snprintf(eq->hw_key, sizeof(eq->hw_key), "%s", key);
 
-    if (!first && !route_changed)
+    AhOwed *o = find_owed(eq, key);
+    if (!fresh) {
+        /* The user moved the raised volume: that is what gets divided back now. */
+        const float part = atomic_load(&eq->hw_part);
+        if (o && part > 1.f && !vol_near(max_v / part, o->base))
+            owe(eq, part, part, max_v / part);
         return;
-
-    if (route_changed) {
-        atomic_store(&eq->hw_part, 1.f);
-        atomic_store(&eq->hw_pending, 0.f);
-        eq->hw_boost_target = 1.f;
-        hw_boost_file_save(1.f);
-        if (!(eq->enabled && hw_boost_want(eq) > 1.0001f))
-            rebuild_dsp(eq);
-    } else if (eq->hw_undo_pending > 1.0001f) {
-        atomic_store(&eq->hw_part, eq->hw_undo_pending);
-        eq->hw_boost_target = 0.f;
-        eq->hw_undo_pending = 1.f;
-        rebuild_dsp(eq);
     }
+
+    /* First look at this route: it may still hold a raise from before. */
+    float share = 1.f;
+    if (o) {
+        share = owed_share(o, max_v);
+        if (share <= 1.f)
+            owe(eq, 1.f, 1.f, 0.f);
+    }
+    atomic_store(&eq->hw_part, share);
+    atomic_store(&eq->hw_pending, 0.f);
+    eq->hw_boost_target = share > 1.f ? 0.f : 1.f;
+    /* With a raise coming, leave the digital gain low until sync sets it. */
+    if (share > 1.f || !(eq->enabled && hw_boost_want(eq) > 1.0001f))
+        rebuild_dsp(eq);
 
     if (eq->enabled && hw_boost_want(eq) > 1.0001f)
         sync_hw_boost_locked(eq, hw_boost_want(eq), false);
-    else if (atomic_load(&eq->hw_part) > 1.0001f)
+    else if (share > 1.f)
         sync_hw_boost_locked(eq, 1.f, false);
 }
 
 static const struct pw_device_events hw_events = {
     PW_VERSION_DEVICE_EVENTS,
+    .info = on_hw_info,
     .param = on_hw_param,
 };
 
@@ -1531,7 +1666,13 @@ static void destroy_hw_proxy(AhPipewireEq *eq)
     eq->hw_n_vols = 0;
     eq->hw_vol_valid = false;
     memset(eq->hw_vol, 0, sizeof(eq->hw_vol));
+    eq->hw_dev_name[0] = '\0';
+    eq->hw_key[0] = '\0';
+    /* The share belonged to this route; the ledger still has it. */
+    atomic_store(&eq->hw_part, 1.f);
     atomic_store(&eq->hw_pending, 0.f);
+    eq->hw_boost_target = 1.f;
+    rebuild_dsp(eq);
 }
 
 static void bind_hardware_sink_locked(AhPipewireEq *eq, uint32_t id, bool can_sync)
@@ -1917,7 +2058,9 @@ static void teardown_graph(AhPipewireEq *eq)
     }
 
     destroy_sink_proxy(eq, alive);
-    destroy_hw_proxy(eq);
+    /* Another route still raised (headphones are in)? Keep watching for it. */
+    if (!alive || !owes(eq))
+        destroy_hw_proxy(eq);
 
     if (alive)
         core_sync(eq);
@@ -2009,14 +2152,9 @@ static void disconnect_pw(AhPipewireEq *eq)
     eq->n_links = 0;
 
     destroy_sink_proxy(eq, true);
-    {
-        const float cur_part = atomic_load(&eq->hw_part);
-        if (cur_part > 1.0001f)
-            eq->hw_undo_pending = cur_part;
-        atomic_store(&eq->hw_part, 1.f);
-        eq->hw_boost_target = 1.f;
-    }
     destroy_hw_proxy(eq);
+    for (int i = 0; i < AH_MAX_OWED; ++i)
+        eq->owed[i].seq = 0; /* that connection will never answer */
     destroy_all_stream_inspects(eq);
 
     if (eq->metadata) {
@@ -2214,13 +2352,21 @@ static void *recover_main(void *arg)
 
         bool need = atomic_load(&eq->disconnected) ||
                     (eq->want_enabled && !eq->core);
-        if (!need && eq->loop && eq->core && eq->want_enabled) {
-            pw_thread_loop_lock(eq->loop);
-            need = graph_needs_rearm(eq);
-            /* A stream never left the speakers: the 2 s wait runs out here. */
-            if (!need && eq->enabled && atomic_load(&eq->hw_pending) > 0.f)
-                sync_hw_boost_locked(eq, hw_boost_want(eq), true);
-            pw_thread_loop_unlock(eq->loop);
+        /* Claimed, so a recover on another thread can't destroy the loop under us. */
+        bool idle = false;
+        if (!need && atomic_compare_exchange_strong(&eq->recover_busy, &idle, true)) {
+            if (eq->loop && eq->core) {
+                pw_thread_loop_lock(eq->loop);
+                need = graph_needs_rearm(eq);
+                /* A stream never left the speakers: the 2 s wait runs out here. */
+                if (!need && eq->enabled && atomic_load(&eq->hw_pending) > 0.f)
+                    sync_hw_boost_locked(eq, hw_boost_want(eq), true);
+                /* Off but still owing: watch the speakers until the route is back. */
+                if (!eq->want_enabled && !eq->hw_proxy && owes(eq))
+                    bind_hardware_sink_locked(eq, resolve_hardware_sink(eq), false);
+                pw_thread_loop_unlock(eq->loop);
+            }
+            atomic_store(&eq->recover_busy, false);
         }
 
         if (need)
@@ -2273,7 +2419,7 @@ AhPipewireEq *ah_pw_eq_create(void)
     eq->hw_card_dev = -1;
     eq->hw_route_idx = -1;
     eq->hw_boost_target = 1.f;
-    eq->hw_undo_pending = hw_boost_file_load();
+    owed_load(eq);
     ah_effects_defaults(&eq->fx);
     ah_advanced_defaults(&eq->adv_state);
     eq->adv = ah_advanced_create();
