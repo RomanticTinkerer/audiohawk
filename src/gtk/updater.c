@@ -25,6 +25,7 @@ typedef struct {
     gpointer quit_data;
     char *latest; /* set when GitHub has a newer version */
     gboolean busy;
+    guint retry_id;
 } Updater;
 
 static void check(Updater *u);
@@ -84,6 +85,7 @@ static char *parse_tag(const char *json)
 static void retry_check(gpointer data)
 {
     Updater *u = data;
+    u->retry_id = 0;
     if (!u->busy && !u->latest)
         check(u);
 }
@@ -92,7 +94,9 @@ static void check_failed(Updater *u, const char *tip)
 {
     set_status(u, "Update check failed", tip, FALSE);
     /* At login the network often isn't up yet. */
-    g_timeout_add_seconds_once(AH_RETRY_SECONDS, retry_check, u);
+    if (u->retry_id) /* one timer, however often it was clicked */
+        g_source_remove(u->retry_id);
+    u->retry_id = g_timeout_add_seconds_once(AH_RETRY_SECONDS, retry_check, u);
 }
 
 static void on_checked(GObject *src, GAsyncResult *res, gpointer data)
@@ -222,6 +226,8 @@ static void on_clicked(GtkButton *btn, gpointer data)
 static void updater_free(gpointer data)
 {
     Updater *u = data;
+    if (u->retry_id)
+        g_source_remove(u->retry_id);
     g_free(u->latest);
     g_free(u);
 }
