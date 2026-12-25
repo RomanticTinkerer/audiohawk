@@ -197,6 +197,39 @@ static void test_per_app_enable_loads_saved_chain(void)
     ah_core_shutdown(&core);
 }
 
+/* An AppImage's own binary lives in a /tmp mount that is gone after a reboot. */
+static void test_autostart_uses_appimage(void)
+{
+    char self[4096], path[640], line[4300], want[4300];
+    const ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    CHECK(n > 0);
+    self[n > 0 ? n : 0] = '\0';
+    char *slash = strrchr(self, '/');
+    if (slash)
+        *slash = '\0';
+    snprintf(path, sizeof(path), "%s/autostart/audiohawk.desktop",
+             getenv("XDG_CONFIG_HOME"));
+
+    setenv("APPIMAGE", "/opt/My Apps/AudioHawk.AppImage", 1);
+    /* Ours when we run from inside APPDIR, else it was inherited from another app. */
+    const char *appdirs[] = { self, "/tmp/.mount_other" };
+    for (int i = 0; i < 2; ++i) {
+        setenv("APPDIR", appdirs[i], 1);
+        CHECK(ah_autostart_set(true) == 0);
+        snprintf(want, sizeof(want), "Exec=\"%s\" --background\n", getenv("APPIMAGE"));
+        bool found = false;
+        FILE *f = fopen(path, "r");
+        CHECK(f != NULL);
+        while (f && fgets(line, sizeof(line), f))
+            found = found || strcmp(line, want) == 0;
+        if (f)
+            fclose(f);
+        CHECK(found == (i == 0));
+    }
+    unsetenv("APPIMAGE");
+    unsetenv("APPDIR");
+}
+
 int main(void)
 {
     char dir[] = "/tmp/audiohawk-config-test-XXXXXX";
@@ -205,6 +238,7 @@ int main(void)
 
     test_first_run_and_reset_apply_the_profile();
     test_per_app_enable_loads_saved_chain();
+    test_autostart_uses_appimage();
     test_failed_save_keeps_old_file();
     test_save_follows_symlink();
     test_app_names();

@@ -205,6 +205,15 @@ static int resolve_launcher_exec(char *out, size_t n)
     ssize_t len = readlink("/proc/self/exe", self, sizeof(self) - 1);
     if (len > 0) {
         self[len] = '\0';
+        /* In an AppImage we run from a /tmp mount that is gone after a reboot.
+         * The APPDIR test skips an $APPIMAGE inherited from some other app. */
+        const char *appimage = getenv("APPIMAGE");
+        const char *appdir = getenv("APPDIR");
+        if (appimage && appimage[0] && appdir && appdir[0] &&
+            strncmp(self, appdir, strlen(appdir)) == 0) {
+            snprintf(out, n, "\"%s\"", appimage);
+            return 0;
+        }
         char *slash = strrchr(self, '/');
         if (slash) {
             *slash = '\0';
