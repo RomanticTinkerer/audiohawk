@@ -2281,6 +2281,8 @@ void ah_advanced_process_block(AhAdvancedEngine *eng, float *left, float *right,
             clear_slot(eng, slot);
         eng->was_on[slot] = b->on[slot];
     }
+    if (!b->gain_match || b->ab)
+        eng->gm_g = 1.f;
 
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);

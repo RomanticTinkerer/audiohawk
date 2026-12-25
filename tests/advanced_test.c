@@ -464,6 +464,33 @@ int main(int argc, char **argv)
         ah_advanced_destroy(se);
     }
 
+    /* Gain match ramps from unity when switched back on, not from its old gain. */
+    {
+        AhAdvancedState gs;
+        ah_advanced_defaults(&gs);
+        gs.on[AH_ADV_HEADROOM] = true;
+        gs.param[AH_ADV_HEADROOM][0] = -12.f;
+        gs.gain_match = true;
+        AhAdvancedEngine *ge = ah_advanced_create();
+        CHECK(ge);
+        ah_advanced_apply(ge, &gs, 48000);
+        for (int k = 0; k < 20; ++k) {
+            tone(l, r, n, 48000, 440.f, 0.3f);
+            ah_advanced_process_block(ge, l, r, (uint32_t)n, 48000);
+        }
+        gs.gain_match = false;
+        ah_advanced_apply(ge, &gs, 48000);
+        tone(l, r, n, 48000, 440.f, 0.3f);
+        ah_advanced_process_block(ge, l, r, (uint32_t)n, 48000);
+        gs.gain_match = true;
+        ah_advanced_apply(ge, &gs, 48000);
+        for (int i = 0; i < n; ++i)
+            l[i] = r[i] = 0.3f;
+        ah_advanced_process_block(ge, l, r, (uint32_t)n, 48000);
+        CHECK(l[0] < 0.3f * 0.2512f * 1.4f); /* fixed: 1.0x, stale gain: 2.0x */
+        ah_advanced_destroy(ge);
+    }
+
     ah_advanced_destroy(eng);
     free(l);
     free(r);
