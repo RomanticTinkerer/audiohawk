@@ -92,6 +92,7 @@ struct AhAdvancedEngine {
     int tape_pos;
     AhLimiter lim;
     float gm_g;
+    bool was_on[AH_ADV_SLOTS]; /* switches as of the last block */
     uint32_t rng;
     float spec_e[AH_ADV_SPEC];
     AhBqZ spec_z[AH_ADV_SPEC];
@@ -2231,6 +2232,25 @@ void ah_advanced_reset(AhAdvancedEngine *eng)
     eng->clip_hold = 0.f;
 }
 
+/* What an effect held when it was switched off is old audio by the time it
+ * comes back, so it starts over. */
+static void clear_slot(AhAdvancedEngine *e, int slot)
+{
+    memset(&e->mem[slot], 0, sizeof(e->mem[slot]));
+    switch (slot) {
+    case AH_ADV_SPATIAL3D: memset(&e->spatial, 0, sizeof(e->spatial)); break;
+    case AH_ADV_ROOM: memset(&e->room, 0, sizeof(e->room)); break;
+    case AH_ADV_HALL: memset(&e->hall, 0, sizeof(e->hall)); break;
+    case AH_ADV_CONVOLVE: memset(e->ir_buf, 0, sizeof(e->ir_buf)); break;
+    case AH_ADV_SPEAKERS: memset(e->xdel, 0, sizeof(e->xdel)); break;
+    case AH_ADV_TAPE: memset(e->tape, 0, sizeof(e->tape)); break;
+    case AH_ADV_LIMITER:
+        ah_limiter_init(&e->lim, e->rate ? e->rate : 48000, -1.f, 2.f, 40.f, true);
+        break;
+    default: break;
+    }
+}
+
 void ah_advanced_apply(AhAdvancedEngine *eng, const AhAdvancedState *s, uint32_t rate)
 {
     if (!eng || !s)
@@ -2253,6 +2273,13 @@ void ah_advanced_process_block(AhAdvancedEngine *eng, float *left, float *right,
     if (rate > 0 && rate != eng->rate) {
         eng->rate = rate;
         ah_advanced_reset(eng);
+    }
+
+    for (int slot = 0; slot < AH_ADV_SLOTS; ++slot) {
+        /* A/B bypass keeps state, so adaptive gains don't relearn on each flip. */
+        if (b->on[slot] && !eng->was_on[slot])
+            clear_slot(eng, slot);
+        eng->was_on[slot] = b->on[slot];
     }
 
     struct timespec t0, t1;

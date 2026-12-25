@@ -419,6 +419,51 @@ int main(int argc, char **argv)
     ah_advanced_meters(eng, &m);
     CHECK(m.corr > 0.98f);
 
+    /* An effect switched back on must not replay what it held when it was
+     * switched off. */
+    for (int slot = 0; slot < AH_ADV_SLOTS; ++slot) {
+        AhAdvancedState on, off;
+        ah_advanced_defaults(&on);
+        on.on[slot] = true;
+        /* No random noise, so two engines can be compared. */
+        on.param[AH_ADV_TAPE][2] = -96.f;
+        on.param[AH_ADV_VINYL][0] = on.param[AH_ADV_VINYL][1] = 0.f;
+        off = on;
+        off.on[slot] = false;
+        AhAdvancedEngine *se = ah_advanced_create();
+        CHECK(se);
+        ah_advanced_apply(se, &on, 48000);
+        tone(l, r, n, 48000, 440.f, 0.8f);
+        ah_advanced_process_block(se, l, r, (uint32_t)n, 48000);
+        ah_advanced_apply(se, &off, 48000);
+        memset(l, 0, sizeof(float) * (size_t)n);
+        memset(r, 0, sizeof(float) * (size_t)n);
+        ah_advanced_process_block(se, l, r, (uint32_t)n, 48000);
+        ah_advanced_apply(se, &on, 48000);
+        memset(l, 0, sizeof(float) * (size_t)n);
+        memset(r, 0, sizeof(float) * (size_t)n);
+        ah_advanced_process_block(se, l, r, (uint32_t)n, 48000);
+        /* It has to sound like an engine that never ran the effect. */
+        AhAdvancedEngine *fresh = ah_advanced_create();
+        CHECK(fresh);
+        float *fl = calloc((size_t)n, sizeof(float));
+        float *fr = calloc((size_t)n, sizeof(float));
+        CHECK(fl && fr);
+        ah_advanced_apply(fresh, &on, 48000);
+        ah_advanced_process_block(fresh, fl, fr, (uint32_t)n, 48000);
+        float diff = 0.f;
+        for (int i = 0; i < n; ++i)
+            diff = fmaxf(diff, fmaxf(fabsf(l[i] - fl[i]), fabsf(r[i] - fr[i])));
+        free(fl);
+        free(fr);
+        ah_advanced_destroy(fresh);
+        if (diff > 1e-6f) {
+            fprintf(stderr, "%s replays old audio\n", ah_advanced_slot_key(slot));
+            CHECK(false);
+        }
+        ah_advanced_destroy(se);
+    }
+
     ah_advanced_destroy(eng);
     free(l);
     free(r);
