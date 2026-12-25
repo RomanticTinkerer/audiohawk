@@ -174,10 +174,18 @@ static void push_state(AdvPage *p)
     read_chain(p, &s);
     if (s.per_app) {
         GtkStringObject *obj = GTK_STRING_OBJECT(adw_combo_row_get_selected_item(p->app));
-        if (obj)
-            ah_advanced_select_app(&s, gtk_string_object_get_string(obj));
-        read_chain(p, &s);
-        ah_advanced_store_app(&s);
+        if (!p->core->advanced.per_app) {
+            /* Just turned on: ah_core_set_advanced loads this app's saved chain,
+             * so don't store the current one over it here. */
+            if (obj)
+                snprintf(s.app_name, sizeof(s.app_name), "%s",
+                         gtk_string_object_get_string(obj));
+        } else {
+            if (obj)
+                ah_advanced_select_app(&s, gtk_string_object_get_string(obj));
+            read_chain(p, &s);
+            ah_advanced_store_app(&s);
+        }
     }
     ah_core_set_advanced(p->core, &s);
 }
@@ -219,6 +227,8 @@ static void on_switch(GObject *obj, GParamSpec *pspec, gpointer user_data)
         mark_custom(p);
     refresh_sensitivity(p);
     push_state(p);
+    if (obj == G_OBJECT(p->per_app))
+        fill_from_core(p); /* show the chain the app brought back */
 }
 
 static void on_combo(GObject *obj, GParamSpec *pspec, gpointer user_data)

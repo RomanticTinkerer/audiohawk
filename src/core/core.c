@@ -56,6 +56,23 @@ static void load_profile_chain(AhCore *core, const AhProfileDef *def)
     ah_advanced_store_app(&core->advanced); /* no-op unless per-app is on */
 }
 
+/* Per-app was just turned on: bring back the app's saved chain. An app still at
+ * the defaults never had one, so it takes the current chain. */
+static void load_app_chain(AhAdvancedState *s)
+{
+    AhAdvancedState def, saved = *s;
+    ah_advanced_defaults(&def);
+    saved.per_app = false; /* so select_app doesn't store the current chain first */
+    ah_advanced_select_app(&saved, s->app_name);
+    if (memcmp(saved.on, def.on, sizeof(def.on)) != 0 ||
+        memcmp(saved.param, def.param, sizeof(def.param)) != 0) {
+        memcpy(s->on, saved.on, sizeof(s->on));
+        memcpy(s->param, saved.param, sizeof(s->param));
+        s->preset = 0;
+    }
+    ah_advanced_store_app(s);
+}
+
 int ah_core_init(AhCore *core)
 {
     if (!core)
@@ -133,8 +150,11 @@ int ah_core_set_advanced(AhCore *core, const AhAdvancedState *adv)
 {
     if (!core || !adv)
         return -1;
+    const bool enabling = adv->per_app && !core->advanced.per_app;
     core->advanced = *adv;
     ah_advanced_clamp(&core->advanced);
+    if (enabling)
+        load_app_chain(&core->advanced);
     int r = ah_core_sync_pipeline(core);
     ah_advanced_save(&core->advanced);
     return r;

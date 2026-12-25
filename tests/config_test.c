@@ -152,6 +152,51 @@ static void test_first_run_and_reset_apply_the_profile(void)
     ah_core_shutdown(&core);
 }
 
+static void set_per_app(AhCore *core, bool on, const char *app)
+{
+    AhAdvancedState s = core->advanced;
+    s.per_app = on;
+    snprintf(s.app_name, sizeof(s.app_name), "%s", app);
+    ah_core_set_advanced(core, &s);
+}
+
+static void test_per_app_enable_loads_saved_chain(void)
+{
+    static AhCore core;
+    CHECK(ah_core_init(&core) == 0);
+    CHECK(ah_core_reset(&core) == 0);
+
+    set_per_app(&core, true, "firefox");
+    AhAdvancedState s = core.advanced;
+    memset(s.on, 0, sizeof(s.on));
+    s.on[AH_ADV_TUBE] = true;
+    ah_advanced_store_app(&s);
+    ah_core_set_advanced(&core, &s);
+    set_per_app(&core, false, "firefox");
+    ah_core_set_profile(&core, AH_PROFILE_MUSIC);
+
+    /* Across a restart too. */
+    ah_core_shutdown(&core);
+    CHECK(ah_core_init(&core) == 0);
+    set_per_app(&core, true, "firefox");
+    CHECK(core.advanced.on[AH_ADV_TUBE]);
+    CHECK(!core.advanced.on[AH_ADV_CENTRE_PUNCH]);
+
+    /* An app with no saved chain keeps the current one. */
+    set_per_app(&core, false, "firefox");
+    ah_core_set_profile(&core, AH_PROFILE_MUSIC);
+    set_per_app(&core, true, "steam");
+    CHECK(core.advanced.on[AH_ADV_CENTRE_PUNCH]);
+
+    /* A profile picked while per-app is on belongs to that app. */
+    ah_core_set_profile(&core, AH_PROFILE_MOVIE);
+    set_per_app(&core, false, "steam");
+    ah_core_set_profile(&core, AH_PROFILE_MUSIC);
+    set_per_app(&core, true, "steam");
+    CHECK(core.advanced.on[AH_ADV_HALL]);
+    ah_core_shutdown(&core);
+}
+
 int main(void)
 {
     char dir[] = "/tmp/audiohawk-config-test-XXXXXX";
@@ -159,6 +204,7 @@ int main(void)
         return 1;
 
     test_first_run_and_reset_apply_the_profile();
+    test_per_app_enable_loads_saved_chain();
     test_failed_save_keeps_old_file();
     test_save_follows_symlink();
     test_app_names();
