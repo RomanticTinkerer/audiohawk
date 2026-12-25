@@ -163,7 +163,7 @@ int ah_effects_save(const AhEffectsState *fx)
 
     char path[640];
     snprintf(path, sizeof(path), "%s/effects.conf", ah_config_dir());
-    FILE *f = fopen(path, "w");
+    FILE *f = ah_save_open(path);
     if (!f)
         return -1;
 
@@ -184,6 +184,5 @@ int ah_effects_save(const AhEffectsState *fx)
     fprintf(f, "dialogue_enhancer=%s\n", tmp.dialogue_enhancer ? "true" : "false");
     fprintf(f, "dialogue_strength=%d\n", tmp.dialogue_strength);
     fprintf(f, "pitch=%d\n", tmp.pitch);
-    fclose(f);
-    return 0;
+    return ah_save_close(f, path);
 }

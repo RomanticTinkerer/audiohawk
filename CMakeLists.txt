@@ -42,6 +42,13 @@ if(BUILD_TESTING)
         target_compile_options(audiohawk_eq_test PRIVATE -Wall -Wextra -Werror)
     endif()
     add_test(NAME eq COMMAND audiohawk_eq_test)
+    # The savers need config.c. These tests stub ah_config_dir, so rename its copy.
+    add_library(audiohawk_test_save OBJECT src/core/config.c)
+    target_include_directories(audiohawk_test_save PRIVATE include)
+    target_compile_definitions(audiohawk_test_save PRIVATE ah_config_dir=ah_config_dir_unused)
+    foreach(t spatial advanced eq)
+        target_link_libraries(audiohawk_${t}_test PRIVATE audiohawk_test_save)
+    endforeach()
     if(UNIX)
         add_executable(audiohawk_config_test
             tests/config_test.c

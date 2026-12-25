@@ -842,7 +842,7 @@ int ah_advanced_save(const AhAdvancedState *s)
 
     char path[640];
     snprintf(path, sizeof(path), "%s/advanced.conf", ah_config_dir());
-    FILE *f = fopen(path, "w");
+    FILE *f = ah_save_open(path);
     if (!f)
         return -1;
     fprintf(f, "# AudioHawk advanced effects\n");
@@ -859,8 +859,7 @@ int ah_advanced_save(const AhAdvancedState *s)
         fprintf(f, "%sname=%s\n", prefix, tmp.apps[a].name);
         save_chain(f, prefix, tmp.apps[a].on, tmp.apps[a].param);
     }
-    fclose(f);
-    return 0;
+    return ah_save_close(f, path);
 }
 
 /* ---------- DSP ---------- */

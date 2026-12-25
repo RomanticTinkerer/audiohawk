@@ -59,6 +59,18 @@ static void test_failed_save_keeps_old_file(void)
     ah_app_profiles_init(&apps);
     CHECK(ah_app_profiles_upsert(&apps, "mpv", AH_PROFILE_MOVIE, true) == 0);
     CHECK(ah_autostart_set(true) == 0);
+    AhEffectsState fx, fx_back;
+    ah_effects_defaults(&fx);
+    fx.bass_level = 80;
+    CHECK(ah_effects_save(&fx) == 0);
+    AhEqualizerState eq, eq_back;
+    ah_eq_state_defaults(&eq);
+    eq.custom_20[19] = 9.f; /* the last line of the file */
+    CHECK(ah_eq_state_save(&eq) == 0);
+    static AhAdvancedState adv, adv_back;
+    ah_advanced_defaults(&adv);
+    adv.on[AH_ADV_TUBE] = true;
+    CHECK(ah_advanced_save(&adv) == 0);
 
     signal(SIGXFSZ, SIG_IGN);
     struct rlimit old;
@@ -67,6 +79,9 @@ static void test_failed_save_keeps_old_file(void)
     const int settings_rc = ah_settings_save(&s);
     const int apps_rc = ah_app_profiles_save(&apps);
     const int autostart_rc = ah_autostart_set(true);
+    const int fx_rc = ah_effects_save(&fx);
+    const int eq_rc = ah_eq_state_save(&eq);
+    const int adv_rc = ah_advanced_save(&adv);
     file_limit(old.rlim_cur);
 
     CHECK(settings_rc != 0);
@@ -77,9 +92,18 @@ static void test_failed_save_keeps_old_file(void)
     ah_app_profiles_load(&apps_back);
     CHECK(apps_back.count == 1 && apps_back.entries[0].profile == AH_PROFILE_MOVIE);
     CHECK(ah_autostart_is_installed());
+
+    CHECK(fx_rc != 0);
+    CHECK(eq_rc != 0);
+    CHECK(adv_rc != 0);
+    ah_effects_load(&fx_back);
+    CHECK(fx_back.bass_level == 80);
+    ah_eq_state_load(&eq_back);
+    CHECK(eq_back.custom_20[19] == 9.f);
+    ah_advanced_load(&adv_back);
+    CHECK(adv_back.on[AH_ADV_TUBE]);
 }
 
-/* Dotfile managers symlink config files; saving must not replace the link. */
 static void test_save_follows_symlink(void)
 {
     char path[640], real[640];

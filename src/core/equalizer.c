@@ -352,7 +352,7 @@ int ah_eq_state_save(const AhEqualizerState *st)
 
     char path[640];
     snprintf(path, sizeof(path), "%s/equalizer.conf", ah_config_dir());
-    FILE *f = fopen(path, "w");
+    FILE *f = ah_save_open(path);
     if (!f)
         return -1;
 
@@ -367,6 +367,5 @@ int ah_eq_state_save(const AhEqualizerState *st)
         fprintf(f, "custom15_%d=%.3f\n", i, st->custom_15[i]);
     for (int i = 0; i < 20; ++i)
         fprintf(f, "custom20_%d=%.3f\n", i, st->custom_20[i]);
-    fclose(f);
-    return 0;
+    return ah_save_close(f, path);
 }
